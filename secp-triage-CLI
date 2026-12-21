@@ -1,0 +1,2009 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+secp-triage-CLI — 同心共育生产环境问题排查 CLI（单文件，仅标准库）
+
+定位：给 AI 智能体/客服/运维用的「只读排查 + 脱敏输出」工具。
+- 不写生产数据、不发送钉钉消息；只做查询、比对、生成话术草稿。
+- 输出默认脱敏：不出现 token、账号/用户/机构/校区/班级等内部编号、接口路径、内部表名/服务名。
+- 内部排障要留原始编号时，显式 --internal 且环境变量 SECP_TRIAGE_ALLOW_RAW=1（禁止外发）。
+
+子命令：
+  doctor                         自检（Python / 会话 / 脱敏回归）
+  login --school 关键词          运营端代登录进校，写会话（可选，需要 playwright；凭据可存本机）
+  config set-ops                 本机保存运营端凭据（0600，不进安装包），供 login/自动进校复用
+  teacher-check --teacher 姓名   核对「手机端身份班级」与「智慧课表任课班级」是否一致
+  attend zero --start --end      考勤零记录统计：区间内一次打卡都没有的学生名单与人数
+  badge order --student 姓名     校徽订单 / 加工单状态查询（待制作/制作中/物流中/已完成/已作废）
+  about                          安装后能力介绍：能做什么、能查哪些内容、常用命令
+  kb list|search|show            内置排查知识库（问题口径 + 自助方案 + 客服话术）
+  redact [--text|--file|stdin]   脱敏文本；--check 检查是否含敏感信息
+
+最小依赖：Python 3.8+；login 子命令需要 playwright（可选）。
+"""
+import argparse
+import datetime as _dt
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import zipfile
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.4.1"
+BASE = os.environ.get("SECP_BASE", "https://secp.zj-caiyu.com").rstrip("/")
+CONFIG_DIR = os.path.expanduser(
+    os.environ.get("SECP_TRIAGE_HOME", os.path.join(os.path.expanduser("~"), ".config", "secp-triage"))
+)
+DEFAULT_SESSION = os.path.join(CONFIG_DIR, "session.json")
+
+
+class TriageError(Exception):
+    pass
+
+
+def die(msg, code=1):
+    print("错误：" + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+# --------------------------------------------------------------------------
+# 脱敏层
+# --------------------------------------------------------------------------
+
+# 输出 JSON 时直接丢弃的字段（避免结构里带内部编号/凭据）
+DROP_KEYS = {
+    "token", "authorization", "password", "pwd", "secret", "appsecret", "app_secret",
+    "refreshtoken", "refresh_token", "accesstoken", "access_token",
+    "userid", "accountid", "orgid", "campusid", "corpid", "classid", "studentid", "teacherid",
+    "guardianid", "relationid", "messageid", "openconversationid", "opendingtalkid",
+    "senderid", "receiverid", "deptid", "gradeid", "periodid", "schoolid", "extid", "extuserid",
+    "tenantid", "id",
+}
+
+# 输出 JSON 时要打码的字段
+MASK_KEYS = {"mobile", "phone", "telephone", "tel", "mobileno", "phone_no"}
+
+# 文本里要隐去的内部词（表名/服务名/类名/字段名/内部术语）
+INTERNAL_GLOSSARY = [
+    "class_teacher", "teacher_teach_info", "class_teaching", "sys_class_guardian",
+    "secp-system", "course-arrangement", "dingtalk-mid", "secp_system",
+    "ClassTeacherDO", "TeacherTeachInfoDO", "TeacherTeachInfoServiceImpl", "ClassTeachingCommandService",
+    "ClassCommandService", "TeacherQueryService", "UserQueryService", "ClassTeacherMapper",
+    "ClassFeign", "UserFeign", "classFeign", "userFeign",
+    "teachClasses", "teachInfo", "selectPage", "selectDetailPage", "deleteByUserId",
+    "replaceByTeacher", "replaceTeachers", "replaceTeacherRole",
+    "openDingTalkId", "openConversationId", "messageId", "orgId", "campusId", "corpId",
+    "userId", "accountId", "classId", "extId", "extUserId", "studentId", "teacherId", "guardianId",
+]
+
+# 接口/表名等常见泄漏特征（redact --check 用）
+SENSITIVE_PATTERNS = {
+    "手机号": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    "长编号(≥10位)": re.compile(r"(?<![A-Za-z0-9])\d{10,}(?![A-Za-z0-9])"),
+    "令牌/Bearer": re.compile(r"(?i)(bearer\s+\S+|at2_[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_\-]{10,}\.)"),
+    "接口路径": re.compile(r"/(?:api|front)/[A-Za-z0-9_/\-{}.:]+"),
+    "钉钉/内部标识": re.compile(r"\bding[a-z0-9]{16,}\b"),
+    "链接": re.compile(r"https?://[^\s，。；;]+"),
+    "内部词": re.compile("|".join(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(w) for w in INTERNAL_GLOSSARY)),
+}
+
+
+def mask_mobile(m):
+    s = str(m or "")
+    if re.fullmatch(r"1[3-9]\d{9}", s):
+        return s[:3] + "****" + s[-4:]
+    return s
+
+
+def redact_text(s):
+    """把文本里的凭据、内部编号、接口、内部词隐去。非字符串原样返回。"""
+    if not isinstance(s, str):
+        return s
+    out = s
+    out = re.sub(r"(?i)\b(authorization|token|password|pwd|secret)\b\s*[:=]\s*[\"']?[^\s\"',;]+",
+                 r"\1=<已隐去>", out)
+    out = re.sub(r"(?i)Bearer\s+[A-Za-z0-9._\-]+", "Bearer <已隐去>", out)
+    out = re.sub(r"\bat2_[A-Za-z0-9]+", "<令牌已隐去>", out)
+    out = re.sub(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", "<令牌已隐去>", out)
+    out = re.sub(r"\bding[a-z0-9]{16,}\b", "<内部标识>", out)
+    out = re.sub(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)", r"\1****\2", out)
+    out = re.sub(r"https?://[^\s，。；;、)）\"']+", "<链接>", out)
+    out = re.sub(r"/(?:api|front)/[A-Za-z0-9_/\-{}.:]+", "<接口>", out)
+    out = re.sub(r"(?<![A-Za-z0-9])\d{10,}(?![A-Za-z0-9])", "<编号>", out)
+    for w in INTERNAL_GLOSSARY:
+        out = re.sub(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(w), "<内部标识>", out)
+    return out
+
+
+def redact_obj(obj):
+    """递归脱敏 JSON 对象：丢敏感键、手机号打码、字符串值走 redact_text。"""
+    if isinstance(obj, dict):
+        clean = {}
+        for k, v in obj.items():
+            kk = str(k).lower()
+            if kk in DROP_KEYS or any(t in kk for t in ("token", "password", "secret", "authorization")):
+                continue
+            if kk in MASK_KEYS:
+                clean[k] = mask_mobile(v)
+                continue
+            clean[k] = redact_obj(v)
+        return clean
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, str):
+        return redact_text(obj)
+    return obj
+
+
+def detect_sensitive(s):
+    hits = {}
+    for name, pat in SENSITIVE_PATTERNS.items():
+        n = len(pat.findall(s or ""))
+        if n:
+            hits[name] = n
+    return hits
+
+
+# --------------------------------------------------------------------------
+# 会话 / 只读 API
+# --------------------------------------------------------------------------
+
+class Session:
+    def __init__(self, token, org_id, campus_id, school=""):
+        self.token = token
+        self.org_id = str(org_id or "")
+        self.campus_id = str(campus_id or "")
+        self.school = school or ""
+
+    def headers(self):
+        # 四头缺一不可；缺 campusid 会 200 但 0 条
+        return {
+            "authorization": self.token,
+            "token": self.token,
+            "orgid": self.org_id,
+            "campusid": self.campus_id,
+            "Accept": "application/json,*/*",
+            "User-Agent": "secp-triage-CLI/%s" % VERSION,
+        }
+
+
+def _read_session_file(path):
+    if not path or not os.path.exists(path):
+        return None
+    raw = open(path, "r", encoding="utf-8").read().strip()
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        d = json.loads(raw)
+        if d.get("token"):
+            return Session(d.get("token"), d.get("orgId"), d.get("campusId"), d.get("school", ""))
+        return None
+    lines = [x.strip() for x in raw.splitlines() if x.strip()]
+    tok, org, camp = (lines + ["", "", ""])[:3]
+    if not tok:
+        return None
+    return Session(tok, org, camp)
+
+
+def load_session(a):
+    tok = os.environ.get("SECP_TOKEN", "")
+    org = os.environ.get("SECP_ORG_ID", "")
+    camp = os.environ.get("SECP_CAMPUS_ID", "")
+    school = ""
+    sess = None
+    if getattr(a, "token_file", None):
+        sess = _read_session_file(a.token_file)
+        if not sess:
+            raise TriageError("token 文件不存在或格式不对（应为 token / orgId / campusId 三行）：%s" % a.token_file)
+    if sess is None and not tok:
+        path = getattr(a, "session_file", None) or os.environ.get("SECP_SESSION_FILE") or DEFAULT_SESSION
+        sess = _read_session_file(path)
+    if sess is None:
+        if tok:
+            sess = Session(tok, org, camp, school)
+        else:
+            raise TriageError(
+                "没有可用会话。三种方式任选：① `secp-triage-CLI login --school 学校关键词` 代登录（需 playwright 与运营端账号环境变量）；"
+                "② 传 `--token-file`（三行：token/orgId/campusId）；③ 设环境变量 SECP_TOKEN / SECP_ORG_ID / SECP_CAMPUS_ID"
+            )
+    if getattr(a, "org", None):
+        sess.org_id = str(a.org)
+    if getattr(a, "campus", None):
+        sess.campus_id = str(a.campus)
+    if not sess.token or not sess.org_id or not sess.campus_id:
+        raise TriageError("会话缺 token / orgId / campusId 任一项；用 --org / --campus 补齐，或重新 login")
+    return sess
+
+
+class ApiClient:
+    def __init__(self, sess, timeout=30):
+        self.sess = sess
+        self.timeout = timeout
+
+    def get(self, path):
+        if not path.startswith("/"):
+            path = "/" + path
+        req = urllib.request.Request(BASE + path, headers=self.sess.headers())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                body = r.read().decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise TriageError("接口返回 %d：会话可能失效或无权访问该机构，重新 `secp-triage-CLI login` 取会话后再试" % e.code)
+            raise TriageError("接口返回 HTTP %d" % e.code)
+        except urllib.error.URLError as e:
+            raise TriageError("网络不可达：%s" % str(e.reason))
+        try:
+            data = json.loads(body)
+        except Exception:
+            raise TriageError("接口返回不是 JSON（%d 字符）" % len(body))
+        if isinstance(data, dict) and data.get("success") is False:
+            msg = data.get("message") or data.get("msg") or "接口返回失败"
+            raise TriageError(redact_text(str(msg)))
+        if isinstance(data, dict):
+            code = data.get("code")
+            if code is not None and str(code) not in ("0", "200"):
+                msg = data.get("message") or (data.get("data") if isinstance(data.get("data"), str) else "") or ("接口返回 code=%s" % code)
+                if str(code) in ("401", "403"):
+                    msg = "会话可能失效或无权访问该机构（code=%s）：重新 `secp-triage-CLI login` 取会话后再试" % code
+                raise TriageError(redact_text(str(msg)))
+        return data
+
+
+# --------------------------------------------------------------------------
+# 知识库（脱敏后的口径与话术）
+# --------------------------------------------------------------------------
+
+KB = {
+    "teacher-class-mismatch": {
+        "title": "老师身份和课表对不上（手机端可选班级 ≠ 智慧课表任课班级）",
+        "symptom": "学校/老师反馈：手机端「我的 → 选择身份」里能选的班级，和智慧课表的课表/任课班级对不上（如身份里有旧班、没有课表上的班）。",
+        "check": [
+            "用 `secp-triage-CLI teacher-check --teacher 姓名` 做只读比对（需先进校取会话）。",
+            "身份名单：手机端身份选择里的班级（来自班级带班名单）。",
+            "课表任课名单：智慧课表「系统设置 → 教师带班信息」里的班级（课表按它显示）。",
+            "差异 = 两边的班级集合差；若两边完全相同，说明不是名单问题，再查是否缓存/身份未切换。",
+        ],
+        "root_cause": "系统里两处名单独立维护、互不自动同步：手机端身份读取班级带班关系（由带班配置或钉钉家校通讯录同步写入），智慧课表任课读取课表侧的教师任课配置（由智慧课表页面保存/课表导入写入）。改一边不会回写另一边，所以会出现两边不一致。",
+        "self_service": [
+            "先跟学校确认该老师的实际任课班级。",
+            "教务/管理员：在「智慧课表 → 系统设置 → 教师带班信息」核对老师的任教班级与课程并对齐保存。",
+            "同时在「班级带班名单」（或钉钉家校通讯录对应班级）补上缺失班级、移除不教的旧班。",
+            "改完让老师退出重进、重新切换身份刷新。",
+            "同校其他老师也反复出现时，属于产品设计缺口（两套名单未联动），整理证据走研发评估。",
+        ],
+        "draft": "系统里老师的班级名单分两处独立维护——手机端身份选择里的班级，取自班级带班名单；智慧课表的任课和课表，取自课表任课配置。改其中一边不会自动同步到另一边，所以会出现课表上有这个班、身份里没有，或身份里有、课表里没有的情况。\n先跟学校确认老师实际任课班级，把两边对齐：在智慧课表教师带班信息里核对任课，同时在班级带班名单里补齐/移除对应班级；改完让老师退出重进、切换身份刷新即可。",
+        "keywords": ["身份", "课表", "对不上", "带班", "任课", "身份选择", "老师班级"],
+    },
+    "badge-replace-flow": {
+        "title": "补办校徽流程和领用流程是不是一样（流程口径咨询）",
+        "symptom": "客户问：补办校徽流程和领用流程后面一样吗？",
+        "check": [
+            "本地手册/知识库/校徽仓没有「领用 vs 补办」的明确流程口径，先不要凭印象编步骤。",
+            "反问确认具体场景：是家长在小程序重新购买，还是后台重新绑定/补卡。",
+            "口径需产品/运营确认后再答复（C 类待确认）。",
+        ],
+        "root_cause": "流程口径未在本地有可靠出处；校徽侧只有「校徽」一种支付场景，并不直接区分领用/补办。",
+        "self_service": [
+            "如只是校徽丢了要补：后台可核对/解绑旧卡并绑定新卡；家长侧按小程序提示重新购买/申领。",
+            "流程细节以产品/运营口径为准，不自行承诺步骤与费用。",
+        ],
+        "draft": "校徽补办和领用的流程是不是一样，这个口径我这边没核实准，得跟产品/运营确认后再答复你。你主要想确认哪一步——是家长在小程序重新购买，还是后台重新绑定？说一下我接着对。",
+        "keywords": ["校徽", "补办", "领用", "流程", "补卡"],
+    },
+    "guardian-cross-bind": {
+        "title": "亲情通话 / 胸牌拨打串线（打到了别的家长）",
+        "symptom": "老师反馈：某学生胸牌打电话打到另一个孩子家长 / 亲情通话串了 / 两个同名同学拨打串线。",
+        "check": [
+            "先排除卡号撞号：核对涉事学生绑定的校徽号是否重复（注意表内 15 位号与实卡 20 位的换算、±1 容差）。",
+            "再核对监护人关系：拉涉事学生的监护人，按家长账号反查名下孩子；同一家长账号挂到两个不同学生 → 监护人关系串绑，根因在关系表，不在卡号。",
+            "各家长账号名下只有自己孩子 → 关系正常，再往通话链路/终端配置方向查。",
+        ],
+        "root_cause": "同一家长账号被关联到多个学生（同名同学串绑/重复导入）；或校徽编号重复（先排除）。后台保存学生家长是全量覆盖，表单没填的家长会被一并解绑。",
+        "self_service": [
+            "老师/管理员（PC 后台）：家校管理 → 家校通讯录，编辑该学生，监护人只保留正确家长后保存（注意保存是全量覆盖，先核对现有家长）；保存后用胸牌复测拨打/等待通知验证。",
+            "家长（手机端）：「我的」里核对当前绑定的孩子是否正确；绑错就解除后按提示重新绑定（选学校 → 班级 → 学生姓名 → 关系），同名务必核对班级。",
+        ],
+        "draft": "经核对，两张校徽编号互不重复，不是卡片绑定问题；原因是这位孩子的联系人里多关联了一位同名同学的家长账号，导致拨打/通知发到了对方家长。\n可由老师在后台通讯录编辑该学生，监护人只保留正确家长后保存；或请家长在手机端「我的」里核对绑定的孩子，不对就解除后按班级、姓名重新绑定。处理后用胸牌复测一次即可。",
+        "keywords": ["亲情通话", "串线", "打错", "胸牌", "拨打", "家长", "同名"],
+    },
+    "badge-number-check": {
+        "title": "校徽编号核对口径（表内号 vs 系统实卡）",
+        "symptom": "拿学校订单表/重做名单与系统已绑定校徽逐行核对，判定对得上/对不上。",
+        "check": [
+            "表内号是 15 位有效数字 + 5 个 0（Excel 会截断 20 位卡号），先还原成 15 位再比。",
+            "实卡 20 位按「前 16 位 ÷ 10，ROUND_HALF_UP」换算成 15 位；一致或相差 1 都算对得上（截断方向差异）。",
+            "禁用 Python 内置 round()（银行家舍入）；不要用二维码列做匹配依据。",
+            "只有在系统里真查到该号绑在别人名下，才能说「已被他人绑定」。",
+        ],
+        "root_cause": "卡号截断/舍入口径不一致会造成大面积误报；先对齐口径再报数。",
+        "self_service": [
+            "核对结论按「对得上 / 边界差1 / 编号不符 / 学生查无」四类出明细。",
+            "编号不符的走后台解绑重绑；查无此人的多为转学/离校。",
+        ],
+        "draft": "校徽编号已按表内 15 位口径和系统实卡逐一比对：一致的正常使用；差 1 的属于导出截断差异，实物同一张卡；真正对不上的已单独列出，可按名单在后台解绑后重新绑定。",
+        "keywords": ["校徽编号", "核对", "绑定", "对不上", "重做名单", "订单表"],
+    },
+    "attendance-zero": {
+        "title": "考勤零记录统计（多少学生一次没有考勤记录 / 没打卡 / 未识别）",
+        "symptom": "学校/老师问：某段时间有多少学生一次考勤记录都没有、哪些学生没打卡、考勤覆盖率是多少。",
+        "check": [
+            "用 `secp-triage-CLI attend zero --start YYYY-MM-DD --end YYYY-MM-DD --school 学校名` 只读统计（需先进校取会话；默认统计最近 30 天）。",
+            "口径：当天上学/下学任一打卡时间非空即算「有考勤记录」，多个打卡批次合并去重。",
+            "分母取学籍台账（含未进考勤名单的学生），不要只拿考勤名单当全校人数。",
+            "结果分两类：① 考勤名单内但全程未打卡；② 未识别（学籍在册但任何一天都不在考勤名单）。",
+            "需要完整名单或表格：加 `--out-dir ./out`，导出 summary.json 与 xlsx；多校区逐个校区各跑一次。",
+        ],
+        "root_cause": "零考勤分两类根因：名单内未打卡多为学生漏刷/请假/未按流程打卡；未识别多为校徽未绑定、未加入考勤组（整班未识别优先查考勤组归属，如班级毕业重建后归属被清空），或学籍重复。",
+        "self_service": [
+            "考勤名单内未打卡：班主任提醒学生按时刷脸/刷卡；长期请假走请假登记。",
+            "未识别：管理员在后台核对学生校徽绑定状态；整班都未识别的，核对该班级考勤组归属并重新加入考勤组。",
+            "学籍重复（同名学生、姓名带数字后缀等）按原样列出，联系管理员核实学籍后再处理。",
+            "当天数据只更新到执行时刻，跨日复核需整段重跑。",
+        ],
+        "draft": "经系统核对，{区间}内共有 {零考勤人数} 名学生一次考勤记录都没有：其中 {名单内未打卡} 人在考勤名单内但全程未打卡，{未识别} 人未进入考勤名单（多为校徽未绑定或未加入考勤组）。建议先让班主任提醒名单内的学生按时刷脸或刷卡；未识别的请管理员在后台核对校徽绑定与考勤组归属，处理后我再帮您复核一次。",
+        "keywords": ["考勤", "零考勤", "没打卡", "未打卡", "未识别", "打卡", "打卡率", "没有考勤", "考勤记录"],
+    },
+    "attendance-unrecognized": {
+        "title": "整班学生考勤未识别（不在考勤名单里）",
+        "symptom": "老师反馈：某个班学生刷脸/刷卡了，但考勤里查不到记录，或者整班学生都显示未识别、零考勤。",
+        "check": [
+            "先用 `secp-triage-CLI attend zero --start ... --end ...` 看未识别人数是否集中在某个班。",
+            "整班都不在考勤名单：优先排查考勤组归属（班级毕业重建、手动入组后归属可能被清空，学生回新班级后未恢复归属，刷脸会跳过记录生成）。",
+            "零散几人未识别：核对校徽是否绑定、是否转学/新生未同步。",
+        ],
+        "root_cause": "考勤记录按考勤组归属生成；学生不在任何考勤组时，即使刷脸也不会生成考勤记录。",
+        "self_service": [
+            "管理员在后台考勤应用中核对该班级/学生的考勤组归属，重新加入对应考勤组。",
+            "个别学生核对校徽绑定后重试打卡，次日复核。",
+        ],
+        "draft": "这个班的情况属于学生不在考勤名单（未加入考勤组），所以刷脸后也不会生成考勤记录。请管理员在后台核对该班级学生的考勤组归属并重新加入考勤组，加入后让学生再刷一次卡，次日我这边帮您复核。",
+        "keywords": ["考勤组", "未入组", "整班", "刷脸没记录", "未识别"],
+    },
+    "teacher-login-failed": {
+        "title": "登录失败 / 扫码登录失败",
+        "symptom": "老师/管理员反馈登录失败、扫码后仍登录不上。",
+        "check": [
+            "确认账号密码正确、区分大小写；确认扫的是当前最新二维码（二维码有时效）。",
+            "重新生成二维码让对方再扫一次；仍失败时换一台设备/清缓存再试。",
+        ],
+        "root_cause": "多为账号密码输入、验证码/二维码过期或网络问题。",
+        "self_service": [
+            "按登录页提示核对账号密码；重新扫码；退出重进刷新。",
+        ],
+        "draft": "登录失败可能是账号密码、验证码或二维码过期导致。请核对账号密码（区分大小写），用最新二维码重新扫一次；还不行就退出重进、换个浏览器再试，我这边同步帮你看后台状态。",
+        "keywords": ["登录", "登录失败", "扫码", "二维码"],
+    },
+    "badge-order-status": {
+        "title": "校徽加工单 / 订单状态查询（在制作还是已收到货）",
+        "symptom": "学校/家长问：某学生的校徽加工单是什么状态、在制作了吗、寄出了没、收到货了吗。",
+        "check": [
+            "用 `secp-triage-CLI badge order --student 学生姓名 --school 学校关键词` 只读查询（有会话即可；本机配置了运营凭据时会自动进校）。",
+            "订单与加工单共用同一套状态：待制作=已支付待制作；制作中=已交工厂；物流中=已寄出；已完成=已交付/已确认收到；已作废=该加工单取消。",
+            "订单状态看 makeState 与 startMakingTime / sendingTime / doneTime；加工单看 makeNo 与加工单状态。",
+            "同一订单可能同时挂在一张已作废旧加工单和一张有效新加工单上，以有效（非已作废）的那张为准。",
+        ],
+        "root_cause": "订单状态与加工单状态同一套枚举；doneTime 由家长确认或后台标记完成写入。",
+        "self_service": [
+            "制作中/物流中：按时间线等待，物流中提醒查收；已完成：已交付/已收到货，无需再处理。",
+            "待制作：刚支付/刚下单时等待工厂接单；长时间待制作可转运营核查。",
+            "订单与有效加工单状态不一致时，带学校+学生+单号交研发/运营核查。",
+        ],
+        "draft": "查到了，这位学生的校徽订单目前是「已完成/制作中/物流中/待制作」状态；其中已完成表示已交付/已收到货，制作中表示已交工厂还未寄出，物流中表示已经寄出在运输中。",
+        "keywords": ["加工单", "校徽订单", "制作中", "收到货", "物流中", "校徽状态", "寄出", "发货"],
+    },
+}
+
+
+def kb_get(arg):
+    key = arg.strip().lower()
+    if key in KB:
+        return key, KB[key]
+    for k, v in KB.items():
+        if key in v["title"].lower() or key == k:
+            return k, v
+    for k, v in KB.items():
+        if any(key in kw for kw in v["keywords"]):
+            return k, v
+    raise TriageError("知识库里没有「%s」；用 `secp-triage-CLI kb list` 看可用条目" % arg)
+
+
+# --------------------------------------------------------------------------
+# 命令实现
+# --------------------------------------------------------------------------
+
+def add_common(p):
+    p.add_argument("--profile", choices=["agent", "customer"], default="agent",
+                   help="输出档位：agent（默认，脱敏结构）/ customer（仅对外结论与话术）")
+    p.add_argument("--internal", action="store_true",
+                   help="内部排障档：保留原始编号（需环境变量 SECP_TRIAGE_ALLOW_RAW=1，禁止外发）")
+    p.add_argument("--json", action="store_true", help="输出 JSON")
+    p.add_argument("--session-file", default=None, help="会话文件（默认 ~/.config/secp-triage/session.json）")
+    p.add_argument("--token-file", default=None, help="旧版三行 token 文件：token / orgId / campusId")
+    p.add_argument("--org", default=None, help="覆盖 orgId（防会话里残留旧机构）")
+    p.add_argument("--campus", default=None, help="覆盖 campusId")
+
+
+def resolve_profile(a):
+    if getattr(a, "internal", False):
+        if os.environ.get("SECP_TRIAGE_ALLOW_RAW") != "1":
+            die("internal 档会输出原始内部编号，需先设置环境变量 SECP_TRIAGE_ALLOW_RAW=1（输出禁止外发）")
+        return "internal"
+    return getattr(a, "profile", "agent")
+
+
+def out(s, a):
+    """打印文本（非 internal 时过脱敏）。"""
+    if resolve_profile(a) == "internal":
+        print(s)
+    else:
+        print(redact_text(s))
+
+
+def emit_json(obj, a):
+    if resolve_profile(a) == "internal":
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2))
+
+
+def cmd_doctor(a):
+    checks = []
+
+    def add(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    add("python>=3.8", sys.version_info >= (3, 8), "当前 %d.%d.%d" % sys.version_info[:3])
+    add("base_url", bool(BASE), BASE)
+
+    # 会话状态（不打印敏感值）
+    try:
+        sess = load_session(a)
+        add("session", True, "已配置（机构尾号 %s，校区尾号 %s）" % (
+            sess.org_id[-4:] if len(sess.org_id) >= 4 else "**",
+            sess.campus_id[-4:] if len(sess.campus_id) >= 4 else "**"))
+    except TriageError as e:
+        add("session", False, str(e))
+
+    creds = load_ops_creds()
+    add("ops_creds", bool(creds), ("已配置（来源：%s），可自动进校" % creds["source"]) if creds else "未配置；login 需临时传环境变量或先 `secp-triage-CLI config set-ops`")
+    pyp = find_playwright_python()
+    add("playwright", bool(pyp), ("可用：%s" % pyp) if pyp else "未找到（仅影响 login/自动进校）")
+
+    # 脱敏回归：构造一条含各类敏感信息的样例，必须全部被隐去
+    fixture = ("联系方式 13800138000，用户编号 1455000000000000，令牌 at2_abcdef123456，"
+               "接口 /api/system/user/listPage，表 class_teacher，机构 orgId=1455000000000009，"
+               "钉钉 corpId dinga0000000000000000000000000000000，链接 https://secp.zj-caiyu.com/front/pc/sign-in")
+    red = redact_text(fixture)
+    leaks = detect_sensitive(red)
+    add("redaction_selftest", not leaks, "通过" if not leaks else "仍有泄漏：%s" % json.dumps(leaks, ensure_ascii=False))
+
+    ok = all(c["ok"] for c in checks if c["name"] not in ("session", "ops_creds", "playwright"))  # 会话可后补，不阻塞
+    if a.json:
+        emit_json({"ok": ok, "version": VERSION, "checks": checks}, a)
+    else:
+        print("secp-triage-CLI %s 自检" % VERSION)
+        for c in checks:
+            mark = "OK  " if c["ok"] else ("WARN" if c["name"] in ("session", "ops_creds", "playwright") else "FAIL")
+            print("  [%s] %-18s %s" % (mark, c["name"], c["detail"]))
+        print("结论：" + ("通过（session 未就绪时仅影响对应查询子命令）" if ok else "存在失败项，请先修复"))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_redact(a):
+    if a.file:
+        if not os.path.exists(a.file):
+            die("文件不存在：%s" % a.file)
+        raw = open(a.file, "r", encoding="utf-8", errors="ignore").read()
+    elif a.text is not None:
+        raw = a.text
+    else:
+        raw = sys.stdin.read()
+
+    hits = detect_sensitive(raw)
+    if a.check:
+        if a.json:
+            print(json.dumps({"clean": not hits, "hits": hits}, ensure_ascii=False))
+        elif hits:
+            print("发现疑似敏感信息：" + "、".join("%s×%d" % (k, v) for k, v in hits.items()), file=sys.stderr)
+        else:
+            print("未发现疑似敏感信息")
+        sys.exit(0 if not hits else 2)
+
+    red = redact_obj(raw) if isinstance(raw, str) else raw
+    if a.json:
+        print(json.dumps({"redacted": red, "hits": hits}, ensure_ascii=False, indent=2))
+    else:
+        print(red)
+    sys.exit(0)
+
+
+DEFAULT_OPS_FILE = os.path.join(CONFIG_DIR, "ops.json")
+
+
+def load_ops_creds():
+    """运营端凭据读取顺序：环境变量 → 本机 ops.json（0600）。本包不内置任何凭据。"""
+    user = os.environ.get("SECP_OPS_USER", "").strip()
+    pwd = os.environ.get("SECP_OPS_PWD", "")
+    org = os.environ.get("SECP_OPS_ORG", "").strip()
+    if user and pwd and org:
+        return {"user": user, "pwd": pwd, "org": org, "source": "环境变量"}
+    path = os.environ.get("SECP_TRIAGE_OPS_FILE") or DEFAULT_OPS_FILE
+    if os.path.exists(path):
+        try:
+            d = json.load(open(path, "r", encoding="utf-8"))
+            u = str(d.get("user") or d.get("username") or "").strip()
+            pw = str(d.get("pwd") or d.get("password") or "")
+            o = str(d.get("org") or d.get("orgName") or "").strip()
+            if u and pw and o:
+                return {"user": u, "pwd": pw, "org": o, "source": path}
+        except Exception:
+            pass
+    return None
+
+
+def save_ops_creds(user, pwd, org):
+    path = os.environ.get("SECP_TRIAGE_OPS_FILE") or DEFAULT_OPS_FILE
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"user": user, "pwd": pwd, "org": org}, f, ensure_ascii=False)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+    return path
+
+
+def cmd_config(a):
+    action = getattr(a, "config_cmd", None)
+    if action == "set-ops":
+        user = (a.user or os.environ.get("SECP_OPS_USER") or "").strip()
+        pwd = a.pwd or os.environ.get("SECP_OPS_PWD", "")
+        org = (a.org_name or os.environ.get("SECP_OPS_ORG") or "").strip()
+        if not user:
+            user = _ask("运营端账号：").strip()
+        if not pwd:
+            pwd = _ask("运营端密码（输入不显示）：", secret=True)
+        if not org:
+            org = _ask("所属机构名称（登录页选择的那个机构）：").strip()
+        if not (user and pwd and org):
+            die("需要运营端账号三项：--user 账号 --pwd 密码 --org-name 机构名（或环境变量 SECP_OPS_USER / SECP_OPS_PWD / SECP_OPS_ORG）")
+        path = save_ops_creds(user, pwd, org)
+        print("已保存运营端登录凭据到本机（文件权限 600，不进安装包）：%s" % path)
+        print("之后 `secp-triage-CLI login --school 学校名` 或 `secp-triage-CLI attend zero --school 学校名` 可直接自动进校，无需再传账号密码。")
+    elif action == "show":
+        c = load_ops_creds()
+        if not c:
+            print("未配置运营端登录凭据（可用 `secp-triage-CLI config set-ops ...` 保存到本机，或设环境变量 SECP_OPS_*）")
+        else:
+            print("运营端凭据已配置：来源=%s，机构=%s（账号与密码不显示）" % (c["source"], c["org"]))
+    else:
+        print("用法：secp-triage-CLI config set-ops --user 账号 --pwd 密码 --org-name 机构名 | secp-triage-CLI config show", file=sys.stderr)
+        return 2
+
+
+def _has_playwright(py):
+    try:
+        rc = subprocess.run([py, "-c", "import playwright"], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=20).returncode
+        return rc == 0
+    except Exception:
+        return False
+
+
+def _candidate_pythons():
+    cands = [sys.executable]
+    for name in ("python3.13", "python3.12", "python3.11", "python3.10", "python3"):
+        w = shutil.which(name)
+        if w:
+            cands.append(w)
+    patterns = [
+        os.path.expanduser("~/.workbuddy/binaries/python/versions/*/bin/python3"),
+        os.path.expanduser("~/.workbuddy/binaries/python/versions/*/bin/python"),
+        os.path.expanduser("~/Library/Application Support/Doubao/sandbox_runtime/bases/*/bin/python3"),
+        "/opt/homebrew/bin/python3*",
+        "/usr/local/bin/python3*",
+    ]
+    for pat in patterns:
+        cands.extend(sorted(glob.glob(pat), reverse=True))
+    seen, out = set(), []
+    for c in cands:
+        if not c or not os.path.exists(c):
+            continue
+        try:
+            real = os.path.realpath(c)
+        except Exception:
+            real = c
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append(c)
+    return out
+
+
+def find_playwright_python():
+    for py in _candidate_pythons():
+        if _has_playwright(py):
+            return py
+    return None
+
+
+def ensure_playwright_or_reexec():
+    """当前解释器没有 playwright 时，自动换到本机已装 playwright 的解释器（如 WorkBuddy 自带 Python）重跑本命令。"""
+    try:
+        import playwright  # noqa: F401
+        return True
+    except Exception:
+        pass
+    if os.environ.get("SECP_TRIAGE_REEXEC") == "1":
+        return False
+    py = find_playwright_python()
+    if not py:
+        return False
+    try:
+        if os.path.realpath(py) == os.path.realpath(sys.executable):
+            return False
+    except Exception:
+        pass
+    env = dict(os.environ)
+    env["SECP_TRIAGE_REEXEC"] = "1"
+    sys.stderr.write("当前解释器没有 playwright，自动改用：%s\n" % py)
+    sys.stderr.flush()
+    os.execve(py, [py, os.path.abspath(__file__)] + sys.argv[1:], env)
+
+
+def _ask(prompt, secret=False):
+    if not sys.stdin.isatty():
+        return ""
+    if secret:
+        import getpass
+        try:
+            return getpass.getpass(prompt)
+        except Exception:
+            return ""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def _read_page_session(sp):
+    tok = sp.evaluate("()=>sessionStorage.getItem('token')||localStorage.getItem('token')")
+    org_id = sp.evaluate("()=>sessionStorage.getItem('orgId')||localStorage.getItem('orgId')")
+    camp_id = sp.evaluate("()=>sessionStorage.getItem('campusId')||localStorage.getItem('campusId')")
+    return tok, org_id, camp_id
+
+
+def _save_session(tok, org_id, camp_id, school, session_path=None, url=""):
+    if not tok or not org_id or not camp_id:
+        raise TriageError("没拿到完整会话（token/orgId/campusId 至少缺一项）；确认已进入学校后台")
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        for k in ("orgId", "org_id"):
+            if q.get(k) and q[k][0]:
+                org_id = q[k][0]
+        for k in ("campusId", "campus_id"):
+            if q.get(k) and q[k][0]:
+                camp_id = q[k][0]
+    except Exception:
+        pass
+    path = session_path or os.environ.get("SECP_SESSION_FILE") or DEFAULT_SESSION
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"token": tok, "orgId": str(org_id), "campusId": str(camp_id), "school": school or "",
+                   "savedAt": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False)
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+    return {"school": school or "", "path": path, "org_id": str(org_id), "campus_id": str(camp_id)}
+
+
+def do_login(school, user, pwd, org=None, session_path=None):
+    """代登录进校：用户自己的同心共育账号（直接登录）或运营端账号（选机构后去电脑端）。只写会话文件，不输出凭据。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        raise TriageError("未找到带 playwright 的 Python：请用本机已装 playwright 的解释器运行，或 `pip install playwright && playwright install chromium`")
+    if not school:
+        raise TriageError("需要学校名称")
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        ctx = b.new_context(viewport={"width": 1680, "height": 1000}, ignore_https_errors=True)
+        pg = ctx.new_page()
+        pg.goto(BASE + "/front/pc/sign-in", wait_until="domcontentloaded")
+        pg.wait_for_timeout(1800)
+        pg.type("input[type=text]", user, delay=18)
+        pg.type("input[type=password]", pwd, delay=18)
+        pg.click("button:has-text('立即登录')", force=True)
+        pg.wait_for_timeout(4500)
+
+        # 方式 A：用户自己的同心共育学校账号 —— 登录后直接进学校后台，从当前页取会话
+        if not org:
+            tok, org_id, camp_id = _read_page_session(pg)
+            if tok and org_id and camp_id:
+                url = pg.url
+                b.close()
+                res = _save_session(tok, org_id, camp_id, school, session_path, url)
+                res["mode"] = "direct"
+                return res
+            b.close()
+            raise TriageError("该账号登录后没有直接进入学校后台（缺 orgId/campusId）。如果这是运营端账号，请补充所属机构名称（--org-name）再代登录；如果是学校账号，请确认账号能正常登录后台，或让管理员用运营端账号代登录")
+
+        # 方式 B：运营端账号 —— 选机构 → 机构管理搜学校 → 去电脑端
+        try:
+            pg.get_by_text(org, exact=False).first.click()
+            pg.wait_for_timeout(5000)
+        except Exception:
+            pass  # 单机构账号可能无需选机构
+        pg.goto(BASE + "/front/pc/platform-out.html#/org", wait_until="domcontentloaded")
+        pg.wait_for_timeout(6000)
+        inp = pg.locator("input[placeholder='请输入机构名称']").first
+        inp.click()
+        inp.type(school, delay=60)
+        try:
+            pg.click("text=查 询")
+        except Exception:
+            pg.keyboard.press("Enter")
+        pg.wait_for_timeout(4000)
+        row = pg.locator('tbody tr:has-text("%s")' % school).first
+        if row.count() == 0:
+            b.close()
+            raise TriageError("机构管理里没有搜到学校关键词「%s」" % school)
+        with ctx.expect_page() as np:
+            row.locator("button:has-text('去电脑端')").click()
+        sp = np.value
+        sp.wait_for_timeout(5000)
+        tok, org_id, camp_id = _read_page_session(sp)
+        url = sp.url
+        b.close()
+    res = _save_session(tok, org_id, camp_id, school, session_path, url)
+    res["mode"] = "ops"
+    return res
+
+
+def cmd_login(a):
+    school = (a.school or "").strip()
+    if not school:
+        school = _ask("学校名称关键词：")
+    if not school:
+        die("需要 --school 学校名称关键词")
+    # 显式传了 --user/--pwd/--org-name 时只用这几项（用户自己的学校账号不应被本机运营凭据混用）
+    if a.user or a.pwd or a.org_name:
+        user = (a.user or "").strip()
+        pwd = a.pwd or ""
+        org = (a.org_name or "").strip()
+    else:
+        creds = load_ops_creds() or {}
+        user = (creds.get("user") or "").strip()
+        pwd = creds.get("pwd") or ""
+        org = (creds.get("org") or "").strip()
+    # 没有参数/环境/本机凭据时：交互终端里直接问账号密码；非交互终端提示由智能体先向用户索要
+    if not user:
+        user = _ask("同心共育账号（手机号/用户名）：").strip()
+    if not pwd:
+        pwd = _ask("同心共育密码（输入不显示）：", secret=True)
+    if not org:
+        org = _ask("所属机构名称（学校账号直接回车留空；运营端账号必填）：").strip()
+    if not (user and pwd):
+        die("需要同心共育账号和密码：请先向用户询问账号与密码，再用 `secp-triage-CLI login --school 学校名 --user 账号 --pwd 密码 [--org-name 运营端机构名]` 代登录；"
+            "在交互终端可直接运行 `secp-triage-CLI login --school 学校名` 按提示输入（不写进文件/日志）")
+    if getattr(a, "save_ops", False):
+        if not org:
+            die("--save-ops 仅用于运营端账号，需要同时提供 --org-name 机构名")
+        save_ops_creds(user, pwd, org)
+    if not ensure_playwright_or_reexec():
+        die("未找到带 playwright 的 Python（本 CLI 会自动寻找 WorkBuddy 自带 Python/Homebrew 等）；也可用已有取 token 流程生成三行文件，再以 --token-file 传入")
+    res = do_login(school, user, pwd, org or None, getattr(a, "session_file", None))
+    if a.json:
+        print(json.dumps({"ok": True, "school": res["school"], "mode": res.get("mode"), "saved": True}, ensure_ascii=False))
+    else:
+        print("已保存会话（学校：%s，方式：%s，机构尾号 %s，校区尾号 %s）→ %s" % (
+            res["school"], "同心共育账号直登" if res.get("mode") == "direct" else "运营端代登录",
+            res["org_id"][-4:], res["campus_id"][-4:], res["path"]))
+        if res.get("mode") == "ops":
+            print("提示：如机构尾号不对（像服务商机构），请重登或 --org 显式指定学校机构号；当前会话约 1 小时有效，过期重新代登录即可。")
+
+
+def ensure_session(a, school_hint=""):
+    """取会话；没有会话但本机有运营凭据且有学校名时，自动进校（含自动切换带 playwright 的解释器）。"""
+    try:
+        return load_session(a)
+    except TriageError as e:
+        school = (school_hint or getattr(a, "school", "") or "").strip()
+        creds = load_ops_creds()
+        if getattr(a, "token_file", None) or not school or not creds:
+            raise
+        if not ensure_playwright_or_reexec():
+            raise TriageError(str(e) + "；自动进校不可用：未找到带 playwright 的 Python")
+        sys.stderr.write("未检测到会话，正在用本机保存的运营账号自动进校（%s）…\n" % school)
+        sys.stderr.flush()
+        do_login(school, creds["user"], creds["pwd"], creds["org"], getattr(a, "session_file", None))
+        return load_session(a)
+
+
+def run_with_auto_relogin(a, school, fn):
+    """带会话执行 fn(sess)；若接口报会话失效且有运营凭据，自动重新进校后重试一次。"""
+    sess = ensure_session(a, school)
+    try:
+        return fn(sess), sess
+    except TriageError as e:
+        msg = str(e)
+        creds = load_ops_creds()
+        if ("code=401" in msg or "会话可能失效" in msg) and creds and school and not getattr(a, "token_file", None):
+            sys.stderr.write("会话已过期，正在重新进校（%s）…\n" % school)
+            sys.stderr.flush()
+            if not ensure_playwright_or_reexec():
+                raise TriageError("会话已过期，本机有运营凭据但未找到带 playwright 的 Python，无法自动重登；请重新 `secp-triage-CLI login` 或检查 playwright 安装")
+            do_login(school, creds["user"], creds["pwd"], creds["org"], getattr(a, "session_file", None))
+            sess = load_session(a)
+            return fn(sess), sess
+        raise
+
+
+def fetch_teach_infos(client):
+    all_recs = []
+    page = 1
+    while page <= 30:
+        res = client.get("/api/course/teachInfo/selectPage?page=%d&pageSize=300" % page)
+        data = res.get("data")
+        if not isinstance(data, dict):
+            raise TriageError("课表任课接口返回结构异常（可能会话失效或机构不对），重新 login 或 --org/--campus 指定学校后再试")
+        recs = data.get("records") or data.get("list") or []
+        if not recs:
+            break
+        all_recs.extend(recs)
+        total = data.get("total")
+        if total is not None:
+            try:
+                if len(all_recs) >= int(total):
+                    break
+            except Exception:
+                pass
+        if len(recs) < 300:
+            break
+        page += 1
+    return all_recs
+
+
+def demo_teacher_data():
+    return {
+        "userId": "0000000000000001",
+        "userName": "示例老师",
+        "teacherInfos": [
+            {"classId": "c1", "className": "示例年级1班", "gradeName": "示例年级", "courseName": "示例课A"},
+            {"classId": "c1", "className": "示例年级1班", "gradeName": "示例年级", "courseName": "示例课B"},
+            {"classId": "c2", "className": "示例年级2班", "gradeName": "示例年级", "courseName": "示例课A"},
+            {"classId": "c4", "className": "示例年级4班", "gradeName": "示例年级", "courseName": "示例课A"},
+        ],
+    }, [
+        {"classId": "c1", "className": "示例年级1班", "gradeName": "示例年级"},
+        {"classId": "c2", "className": "示例年级2班", "gradeName": "示例年级"},
+        {"classId": "c3", "className": "示例年级3班", "gradeName": "示例年级"},
+    ]
+
+
+def build_teacher_draft(teacher, only_id, only_teach):
+    who = re.sub(r"老师$", "", str(teacher or "").strip()) or str(teacher or "").strip()
+    head = ("%s老师这个情况我再核实了下原因：系统里老师的班级名单分两处独立维护——手机端身份选择里的班级，"
+            "取自班级带班名单；智慧课表的任课和课表，取自课表任课配置。改其中一边不会自动同步到另一边，"
+            "所以会出现课表上有这个班、身份里没有，或身份里有、课表里没有的情况。" % who)
+    ji, jt = "、".join(only_id), "、".join(only_teach)
+    if only_id and only_teach:
+        body = ("这位老师：身份里有%s、没有%s；课表任课里是%s、没有%s。建议先跟学校确认实际任课班级，把两边对齐："
+                "在智慧课表教师带班信息里核对任课，同时在班级带班名单里补上%s、移除%s；改完让老师退出重进、切换身份刷新即可。"
+                % (ji, jt, jt, ji, jt, ji))
+    elif only_id:
+        body = ("这位老师：身份里有%s，课表任课里没有。建议先跟学校确认实际任课班级，若确实不再教这些班，"
+                "在班级带班名单里移除%s；改完让老师退出重进、切换身份刷新即可。" % (ji, ji))
+    elif only_teach:
+        body = ("这位老师：课表任课里有%s，身份名单里没有。建议先跟学校确认实际任课班级，若确实教这些班，"
+                "在班级带班名单里补上%s；改完让老师退出重进、切换身份刷新即可。" % (jt, jt))
+    else:
+        return ("%s老师的身份名单和智慧课表任课配置一致，没有发现两边对不上的情况。"
+                "如果手机端还显示异常，请退出重进、重新切换身份刷新后再试。" % teacher)
+    return head + "\n" + body
+
+
+def cmd_teacher_check(a):
+    profile = resolve_profile(a)
+    teacher = (a.teacher or "").strip()
+    if not teacher and not a.demo:
+        die("需要 --teacher 老师姓名（或 --demo 用内置样例）")
+
+    if a.demo:
+        rec, identity_rows = demo_teacher_data()
+        school = "示例学校"
+    else:
+        school_hint = a.school or ""
+        def _do_tc(sess):
+            client = ApiClient(sess)
+            all_recs = fetch_teach_infos(client)
+            exact = [r for r in all_recs if str(r.get("userName") or "").strip() == teacher]
+            matches = exact or [r for r in all_recs if teacher in str(r.get("userName") or "")]
+            by_user = {}
+            for r in matches:
+                by_user.setdefault(str(r.get("userId") or ""), r)
+            if not by_user:
+                raise TriageError("未在智慧课表任课配置里找到「%s」；请核对姓名，或该老师尚未配任课" % teacher)
+            if len(by_user) > 1:
+                raise TriageError("命中 %d 位同名老师，无法唯一确定；请先在学校后台确认员工，再联系管理员提供更精确信息" % len(by_user))
+            r0 = list(by_user.values())[0]
+            uid = r0.get("userId")
+            u = client.get("/api/system/user/%s" % uid)
+            ud = u.get("data")
+            ti = (ud.get("teacherInfo") if isinstance(ud, dict) else None) or {}
+            return r0, ti.get("teachClasses") or []
+        (rec, identity_rows), used_sess = run_with_auto_relogin(a, school_hint, _do_tc)
+        school = school_hint or used_sess.school or ""
+
+    # 身份侧
+    identity = {}
+    for c in identity_rows:
+        cid = str(c.get("classId") or "")
+        if not cid:
+            continue
+        identity[cid] = {
+            "className": c.get("className") or c.get("name") or "",
+            "gradeName": c.get("gradeName") or "",
+        }
+    # 课表任课侧
+    teach = {}
+    teacher_infos = rec.get("teacherInfos") or []
+    for t in teacher_infos:
+        cid = str(t.get("classId") or "")
+        if not cid:
+            continue
+        item = teach.setdefault(cid, {
+            "className": t.get("className") or "",
+            "gradeName": t.get("gradeName") or "",
+            "courses": [],
+        })
+        cn = t.get("courseName")
+        if cn and cn not in item["courses"]:
+            item["courses"].append(cn)
+
+    only_id = [identity[k]["className"] or k for k in identity if k not in teach]
+    only_teach = [teach[k]["className"] or k for k in teach if k not in identity]
+    # 为便于阅读，按课件/身份顺序
+    id_names = [identity[k]["className"] or k for k in identity]
+    teach_names = ["%s（%s）" % (teach[k]["className"] or k, "、".join(teach[k]["courses"])) if teach[k]["courses"]
+                   else (teach[k]["className"] or k) for k in teach]
+    consistent = not only_id and not only_teach
+
+    result = {
+        "school": school,
+        "teacher": rec.get("userName") or teacher,
+        "consistent": consistent,
+        "identity_classes": id_names,
+        "teaching_classes": teach_names,
+        "only_in_identity": only_id,
+        "only_in_teaching": only_teach,
+        "conclusion": "一致" if consistent else "不一致：两份名单独立维护、互不自动同步",
+        "finding": ("教师身份名单与智慧课表任课配置一致" if consistent else
+                    "身份名单与课表任课配置不一致：只在身份侧 %s；只在课表侧 %s" % (
+                        "、".join(only_id) or "无", "、".join(only_teach) or "无")),
+        "root_cause": "身份名单读班级带班关系，课表任课读课表侧任课配置；两边写入互不同步，改一边不会更新另一边。",
+        "self_service": [
+            "先跟学校确认老师实际任课班级。",
+            "在「智慧课表 → 系统设置 → 教师带班信息」核对任课并保存。",
+            "在「班级带班名单」（或钉钉家校通讯录对应班级）补齐缺失班级、移除不教的旧班。",
+            "改完让老师退出重进、切换身份刷新。",
+        ],
+    }
+    if a.draft or profile == "customer":
+        result["reply_draft"] = build_teacher_draft(result["teacher"], only_id, only_teach)
+
+    if a.json:
+        if profile == "internal":
+            result_full = dict(result)
+            result_full["raw"] = {
+                "userId": rec.get("userId"),
+                "identity": identity,
+                "teaching": teach,
+            }
+            print(json.dumps(result_full, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(redact_obj(result), ensure_ascii=False, indent=2))
+        return
+
+    if profile == "customer":
+        out(result["reply_draft"], a)
+        return
+
+    lines = []
+    lines.append("【老师身份 / 课表任课 核对】")
+    if school:
+        lines.append("学校：%s" % school)
+    lines.append("老师：%s" % result["teacher"])
+    lines.append("身份名单（手机端身份选择）：%s" % ("、".join(id_names) or "无"))
+    lines.append("课表任课名单（智慧课表）：%s" % ("、".join(teach_names) or "无"))
+    if consistent:
+        lines.append("差异：无")
+        lines.append("结论：一致。如果老师仍反馈对不上，多半是手机端缓存或身份没切换，退出重进、切换身份刷新即可。")
+    else:
+        lines.append("差异：")
+        lines.append("  - 只在身份名单：%s" % ("、".join(only_id) or "无"))
+        lines.append("  - 只在课表任课：%s" % ("、".join(only_teach) or "无"))
+        lines.append("结论：不一致。两份名单独立维护、不会自动同步（身份名单读班级带班关系；课表任课读课表任课配置）。")
+        lines.append("处理建议：先跟学校确认实际任课班级；在智慧课表 → 系统设置 → 教师带班信息 核对任课，同时在班级带班名单里补齐/移除对应班级；改完老师退出重进、切换身份刷新。")
+    for ln in lines:
+        out(ln, a)
+    if a.draft:
+        print()
+        out("—— 客服回复草稿 ——", a)
+        out(result["reply_draft"], a)
+
+
+def cmd_kb(a):
+    profile = resolve_profile(a)
+    if a.kb_cmd == "list":
+        rows = [{"id": k, "title": v["title"]} for k, v in KB.items()]
+        if a.json:
+            emit_json({"items": rows}, a)
+        else:
+            for r in rows:
+                out("%-24s %s" % (r["id"], r["title"]), a)
+        return
+    if a.kb_cmd == "search":
+        q = (a.query or "").strip().lower()
+        if not q:
+            die("需要搜索关键词")
+        rows = []
+        for k, v in KB.items():
+            hay = (k + " " + v["title"] + " " + " ".join(v["keywords"]) + " " + v["symptom"]).lower()
+            if q in hay:
+                rows.append({"id": k, "title": v["title"]})
+        if a.json:
+            emit_json({"query": a.query, "items": rows}, a)
+        else:
+            if not rows:
+                print("没有匹配条目")
+            for r in rows:
+                out("%-24s %s" % (r["id"], r["title"]), a)
+        return
+    if a.kb_cmd == "show":
+        key, v = kb_get(a.id)
+        obj = {"id": key, "title": v["title"], "symptom": v["symptom"]}
+        if profile == "customer":
+            obj["self_service"] = v["self_service"]
+            obj["reply_draft"] = v["draft"]
+        else:
+            obj.update({
+                "check": v["check"], "root_cause": v["root_cause"],
+                "self_service": v["self_service"], "reply_draft": v["draft"],
+            })
+        if a.json:
+            emit_json(obj, a)
+            return
+        if profile == "customer" or a.draft:
+            out(v["draft"], a)
+            return
+        out("【%s】" % v["title"], a)
+        out("现象：%s" % v["symptom"], a)
+        print("排查：")
+        for s in v["check"]:
+            out("  - %s" % s, a)
+        out("根因/口径：%s" % v["root_cause"], a)
+        print("自助方案：")
+        for s in v["self_service"]:
+            out("  - %s" % s, a)
+        print("客服话术草稿：")
+        out(v["draft"], a)
+        return
+    die("未知 kb 子命令")
+
+
+# --------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------
+
+
+# --------------------------------------------------------------------------
+# 考勤零记录统计（只读）
+# --------------------------------------------------------------------------
+
+GRADE_ORDER = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "初": 7, "高": 10}
+
+
+def _parse_date(sv, label):
+    try:
+        return _dt.date.fromisoformat(sv)
+    except Exception:
+        raise TriageError("%s日期格式不对（应为 YYYY-MM-DD）：%s" % (label, sv))
+
+
+def _daterange(start, end):
+    d = _parse_date(start, "开始")
+    e = _parse_date(end, "结束")
+    if e < d:
+        raise TriageError("结束日期不能早于开始日期")
+    if (e - d).days > 92:
+        raise TriageError("统计区间过长（上限 93 天）；请分段统计，避免一次请求过多")
+    while d <= e:
+        yield d.isoformat()
+        d += _dt.timedelta(days=1)
+
+
+def _paged_get(client, path):
+    page = 1
+    out = []
+    while True:
+        sep = "&" if "?" in path else "?"
+        body = client.get("%s%spage=%d&rows=500" % (path, sep, page))
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            raise TriageError("分页接口返回结构异常（可能会话失效或机构/校区不对），重新 login 或确认 --org/--campus 后再试")
+        recs = data.get("records") or []
+        out.extend(recs)
+        pages = data.get("pages") or 1
+        if page >= pages or not recs:
+            return out
+        page += 1
+
+
+def _attend_max_order(client):
+    body = client.get("/api/attend/group/getMaxPunchOrder")
+    d = body.get("data") if isinstance(body, dict) else None
+    if isinstance(d, dict):
+        d = d.get("maxPunchOrder") or d.get("punchOrder") or d.get("value") or 2
+    try:
+        n = int(d)
+    except Exception:
+        n = 2
+    return max(1, min(n, 6))
+
+
+def _attend_roster(client):
+    out = {}
+    for x in _paged_get(client, "/api/system/student/scopeListPage"):
+        if not isinstance(x, dict):
+            continue
+        sid = str(x.get("userId") or x.get("studentId") or "")
+        if not sid:
+            continue
+        out[sid] = {
+            "grade": x.get("gradeName") or "",
+            "cls": x.get("className") or "",
+            "name": x.get("fullName") or x.get("studentName") or "",
+            "no": x.get("classStudentNo") or "",
+        }
+    return out
+
+
+def _attend_collect(client, start, end):
+    max_order = _attend_max_order(client)
+    roster, punched, daystat = {}, {}, {}
+    for day in _daterange(start, end):
+        day_ids, day_punched, raw_rows = set(), set(), 0
+        for po in range(1, max_order + 1):
+            rows = _paged_get(client, "/api/attend/attend/listGoAndLeaveInPage?attendDay=%s&punchOrder=%d" % (day, po))
+            for x in rows:
+                if not isinstance(x, dict):
+                    continue
+                raw_rows += 1
+                sid = str(x.get("studentId") or "")
+                if not sid:
+                    continue
+                day_ids.add(sid)
+                roster[sid] = {
+                    "grade": x.get("gradeName") or "",
+                    "cls": x.get("className") or "",
+                    "name": x.get("studentName") or "",
+                }
+                # 上学/下学任一时间有值即算当天有考勤记录
+                if x.get("goPunchTime") or x.get("leavePunchTime"):
+                    day_punched.add(sid)
+        punched[day] = day_punched
+        daystat[day] = {"needAttend": len(day_ids), "punched": len(day_punched)}
+        sys.stderr.write("%s  名单 %d  有打卡 %d\n" % (day, len(day_ids), len(day_punched)))
+        sys.stderr.flush()
+    return max_order, roster, punched, daystat
+
+
+def _grade_key(grade):
+    g = (grade or "").strip()
+    if not g:
+        return (99, "")
+    return (GRADE_ORDER.get(g[:1], 50), g)
+
+
+def _attend_rows(stud, punched_all, roster):
+    rows = []
+    seen = set()
+    for sid, v in stud.items():
+        if sid in punched_all:
+            continue
+        seen.add(sid)
+        rows.append({
+            "grade": v.get("grade") or "",
+            "cls": v.get("cls") or "",
+            "name": v.get("name") or "",
+            "status": "考勤名单内（全程未打卡）" if sid in roster else "未识别（无任何考勤数据）",
+        })
+    # 考勤名单里有、但学籍台账没返回的零打卡学生也计入
+    for sid, v in roster.items():
+        if sid in punched_all or sid in seen:
+            continue
+        rows.append({
+            "grade": v.get("grade") or "",
+            "cls": v.get("cls") or "",
+            "name": v.get("name") or "",
+            "status": "考勤名单内（全程未打卡）",
+        })
+    rows.sort(key=lambda r: (_grade_key(r["grade"]), r["cls"], r["name"]))
+    return rows
+
+
+def _xml_escape(v):
+    return (str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _col_letter(n):
+    s = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _sheet_xml(rows, widths=None):
+    parts = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">']
+    if widths:
+        parts.append("<cols>")
+        for i, w in enumerate(widths, 1):
+            parts.append('<col min="%d" max="%d" width="%s" customWidth="1"/>' % (i, i, w))
+        parts.append("</cols>")
+    parts.append("<sheetData>")
+    for ri, row in enumerate(rows, 1):
+        parts.append('<row r="%d">' % ri)
+        for ci, val in enumerate(row, 1):
+            ref = "%s%d" % (_col_letter(ci), ri)
+            if val is None:
+                val = ""
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                parts.append('<c r="%s"><v>%s</v></c>' % (ref, val))
+            else:
+                parts.append('<c r="%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (ref, _xml_escape(val)))
+        parts.append("</row>")
+    parts.append("</sheetData></worksheet>")
+    return "".join(parts)
+
+
+def _write_xlsx_stdlib(sheet1, sheet2, path):
+    """仅用标准库写最小可用 xlsx（两页：名单 + 口径）。"""
+    wb = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+          '<sheets><sheet name="零考勤学生名单" sheetId="1" r:id="rId1"/>'
+          '<sheet name="对比与口径" sheetId="2" r:id="rId2"/></sheets></workbook>')
+    wb_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+               '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+               '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+               '</Relationships>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+    ctypes = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+              '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+              '<Default Extension="xml" ContentType="application/xml"/>'
+              '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+              '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+              '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+              '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+              '</Types>')
+    styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              '<fonts count="1"><font><sz val="11"/><name val="宋体"/></font></fonts>'
+              '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+              '<borders count="1"><border/></borders>'
+              '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+              '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'
+              '</styleSheet>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", ctypes)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("xl/workbook.xml", wb)
+        z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        z.writestr("xl/styles.xml", styles)
+        z.writestr("xl/worksheets/sheet1.xml", _sheet_xml(sheet1, widths=[6, 12, 16, 14, 26]))
+        z.writestr("xl/worksheets/sheet2.xml", _sheet_xml(sheet2, widths=[34, 100]))
+
+
+def _attend_draft(school, start, end, counts):
+    if counts["zero"] == 0:
+        return "%s %s 至 %s 的考勤已核对：这段期间没有零考勤学生，考勤记录完整。" % (school or "学校", start, end)
+    return ("%s %s 至 %s 的考勤已核对：共有 %d 名学生一次考勤记录都没有。其中 %d 人在考勤名单内但全程未打卡，%d 人未进入考勤名单（多为校徽未绑定或未加入考勤组）。"
+            "建议先让班主任提醒名单内的学生按时刷脸或刷卡；未识别的请管理员在后台核对学生校徽绑定与考勤组归属，处理后我再帮您复核一次。") % (
+        school or "学校", start, end, counts["zero"], counts["inRoster"], counts["unrecognized"])
+
+
+def _attend_demo(start, end):
+    stud = {}
+    for i in range(1, 121):
+        sid = "demo%03d" % i
+        grade = "%s年级" % ("四" if i <= 60 else "五")
+        cls = "%s年级%d班" % ("四" if i <= 60 else "五", (i % 3) + 1)
+        stud[sid] = {"grade": grade, "cls": cls, "name": "示例学生%03d" % i, "no": i}
+    roster = {sid: {"grade": v["grade"], "cls": v["cls"], "name": v["name"]} for sid, v in stud.items() if sid not in ("demo001", "demo061", "demo062", "demo063")}
+    punched = set(stud) - {"demo001", "demo004", "demo005", "demo062", "demo063", "demo064"}
+    daystat = {}
+    days = list(_daterange(start, end))
+    for idx, day in enumerate(days):
+        daystat[day] = {"needAttend": len(roster) - (1 if idx == 0 else 0), "punched": max(0, len(punched) - (2 if idx == 0 else 0))}
+    return stud, roster, punched, daystat, {sid: None for sid in [x for x in stud if x not in punched]}
+
+
+def cmd_attend_zero(a):
+    profile = resolve_profile(a)
+    today = _dt.date.today()
+    if a.demo:
+        school = a.school or "示例学校"
+        end = a.end or today.isoformat()
+        start = a.start or (today - _dt.timedelta(days=29)).isoformat()
+        stud, roster, punched, daystat, _ = _attend_demo(start, end)
+        max_order = 2
+        days = list(_daterange(start, end))
+    else:
+        end = a.end or today.isoformat()
+        start = a.start or (_parse_date(end, "结束") - _dt.timedelta(days=29)).isoformat()
+        _parse_date(start, "开始")
+        _parse_date(end, "结束")
+        school_hint = a.school or ""
+        def _do_att(sess):
+            client = ApiClient(sess)
+            mo, ro, pu, ds = _attend_collect(client, start, end)
+            st = _attend_roster(client)
+            return mo, ro, pu, ds, st
+        (max_order, roster, punched, daystat, stud), used_sess = run_with_auto_relogin(a, school_hint, _do_att)
+        school = school_hint or used_sess.school or ""
+
+    if isinstance(punched, dict):
+        punched_all = set()
+        for sset in punched.values():
+            punched_all |= set(sset)
+    else:
+        punched_all = set(punched)
+    rows = _attend_rows(stud, punched_all, roster)
+    in_roster = sum(1 for r in rows if r["status"].startswith("考勤名单"))
+    counts = {
+        "zero": len(rows),
+        "inRoster": in_roster,
+        "unrecognized": len(rows) - in_roster,
+        "students": len(stud),
+        "roster": len(roster),
+        "punchedEver": len(punched_all),
+    }
+    from collections import Counter
+    grade_dist = [{"grade": g or "未分年级", "count": c} for g, c in sorted(Counter(r["grade"] for r in rows).items(), key=lambda x: _grade_key(x[0]))]
+    top_cls = [{"class": k, "count": c} for k, c in Counter(r["cls"] for r in rows if r["cls"]).most_common(6)]
+
+    result = {
+        "school": school,
+        "start": start,
+        "end": end,
+        "days": len(list(_daterange(start, end))),
+        "punch_orders": max_order,
+        "counts": counts,
+        "grade_distribution": grade_dist,
+        "top_classes": top_cls,
+        "zero_students": rows,
+        "daystat": daystat,
+    }
+
+    diff = None
+    if a.prev_json:
+        if not os.path.exists(a.prev_json):
+            raise TriageError("上一轮 summary.json 不存在：%s" % a.prev_json)
+        try:
+            prev = json.load(open(a.prev_json, "r", encoding="utf-8"))
+        except Exception:
+            raise TriageError("上一轮 summary.json 解析失败：%s" % a.prev_json)
+        key = lambda r: (r.get("grade", ""), r.get("cls", ""), r.get("name", ""))  # noqa: E731
+        now_set = {key(r) for r in rows}
+        prev_set = {key(r) for r in prev.get("zero", [])}
+        diff = {
+            "prevCount": len(prev_set),
+            "gone": [list(x) for x in sorted(prev_set - now_set)],
+            "added": [list(x) for x in sorted(now_set - prev_set)],
+        }
+        result["diff"] = diff
+
+    result["conclusion"] = ("该区间内共有 %d 名学生一次考勤记录都没有：考勤名单内全程未打卡 %d 人，未识别（不在任何一天考勤名单）%d 人。" % (
+        counts["zero"], counts["inRoster"], counts["unrecognized"])) if counts["zero"] else "该区间内没有零考勤学生。"
+    draft = _attend_draft(school, start, end, counts)
+    result["reply_draft"] = draft
+
+    exported = None
+    if a.out_dir and profile != "customer":
+        os.makedirs(a.out_dir, exist_ok=True)
+        stem = "%s-零考勤学生名单-截至%s" % (school or "零考勤", end.replace("-", ""))
+        xlsx_path = os.path.join(a.out_dir, stem + ".xlsx")
+        json_path = os.path.join(a.out_dir, "summary.json")
+        sheet1 = [["序号", "年级", "班级", "姓名", "识别状态"]] + [[i, r["grade"], r["cls"], r["name"], r["status"]] for i, r in enumerate(rows, 1)]
+        sheet2 = [["项目", "说明"],
+                  ["学校", school or "(未填写)"],
+                  ["统计区间", "%s 至 %s（%d 天）" % (start, end, result["days"])],
+                  ["学籍台账学生", "%d 人；考勤名单 %d 人；区间内有打卡 %d 人" % (counts["students"], counts["roster"], counts["punchedEver"])],
+                  ["零考勤合计", "%d 人" % counts["zero"]],
+                  ["　其中：考勤名单内全程未打卡", "%d 人" % counts["inRoster"]],
+                  ["　其中：未识别（不在任何一天考勤名单）", "%d 人" % counts["unrecognized"]],
+                  ["年级分布", "、".join("%s %d 人" % (x["grade"], x["count"]) for x in grade_dist)],
+                  ["人数最多班级", "、".join("%s %d 人" % (x["class"], x["count"]) for x in top_cls)],
+                  ["", ""],
+                  ["日期", "应考勤人数 / 实际有打卡人数"]]
+        for day in sorted(daystat):
+            sheet2.append([day, "%d / %d" % (daystat[day]["needAttend"], daystat[day]["punched"])])
+        _write_xlsx_stdlib(sheet1, sheet2, xlsx_path)
+        summary_out = {"meta": {"school": school or "(未填写)", "start": start, "end": end, "days": result["days"]},
+                       "counts": counts, "daystat": daystat, "zero": rows}
+        if diff:
+            summary_out["diff"] = diff
+        json.dump(summary_out, open(json_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        exported = {"xlsx": xlsx_path, "summary": json_path}
+        result["exported"] = exported
+
+    if a.json:
+        if profile == "internal":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif profile == "customer":
+            print(json.dumps(redact_obj({"school": school, "start": start, "end": end, "counts": counts, "conclusion": result["conclusion"], "reply_draft": draft}), ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(redact_obj(result), ensure_ascii=False, indent=2))
+        return
+
+    if profile == "customer":
+        out(draft, a)
+        return
+
+    lines = []
+    lines.append("【考勤零记录统计】")
+    if school:
+        lines.append("学校：%s" % school)
+    lines.append("统计区间：%s 至 %s（%d 天，打卡批次 %d）" % (start, end, result["days"], max_order))
+    lines.append("学籍台账：%d 人；考勤名单：%d 人；区间内至少打卡一次：%d 人" % (counts["students"], counts["roster"], counts["punchedEver"]))
+    lines.append("零考勤合计：%d 人" % counts["zero"])
+    lines.append("  - 考勤名单内（全程未打卡）：%d 人" % counts["inRoster"])
+    lines.append("  - 未识别（不在任何一天考勤名单）：%d 人" % counts["unrecognized"])
+    if not rows:
+        lines.append("结论：全区间内所有在册学生都有考勤记录。")
+    else:
+        lines.append("年级分布：%s" % ("、".join("%s %d 人" % (x["grade"], x["count"]) for x in grade_dist) or "无"))
+        if top_cls:
+            lines.append("人数最多班级：%s" % "、".join("%s %d 人" % (x["class"], x["count"]) for x in top_cls))
+        if diff is not None:
+            lines.append("与上一轮对比：上一轮 %d 人，减少 %d 人，新增 %d 人" % (diff["prevCount"], len(diff["gone"]), len(diff["added"])))
+            if diff["gone"]:
+                lines.append("  - 清出（上一轮在、这次不在）：%s" % "、".join("%s %s %s" % (g, c, n) for g, c, n in diff["gone"][:20]))
+            if diff["added"]:
+                lines.append("  - 新增（这次新出现）：%s" % "、".join("%s %s %s" % (g, c, n) for g, c, n in diff["added"][:20]))
+        limit = a.list_limit if a.list_limit and a.list_limit > 0 else len(rows)
+        lines.append("零考勤名单（%d 人%s）：" % (len(rows), "，仅显示前 %d 人" % limit if limit < len(rows) else ""))
+        for r in rows[:limit]:
+            lines.append("  %s %s %s — %s" % (r["grade"], r["cls"], r["name"], r["status"]))
+        if limit < len(rows):
+            lines.append("  ……其余 %d 人见完整名单（--json 或 --out-dir 导出）" % (len(rows) - limit))
+    # 每日概况
+    days_all = sorted(daystat)
+    if days_all:
+        day_punched = [daystat[d]["punched"] for d in days_all]
+        if len(days_all) <= 14:
+            lines.append("每日概况（应考勤 / 有打卡）：")
+            for d in days_all:
+                lines.append("  %s  %d / %d" % (d, daystat[d]["needAttend"], daystat[d]["punched"]))
+        else:
+            lines.append("每日概况：%d 天日均有打卡 %d 人（最高 %d，最低 %d）；逐日数据见 --json 或 --out-dir 导出的 summary.json" % (
+                len(days_all), round(sum(day_punched) / len(days_all)), max(day_punched), min(day_punched)))
+        lines.append("提示：当天数据只统计到执行时刻；跨日复核需整段重跑。多校区请逐个校区统计。")
+    if exported:
+        lines.append("已导出：%s；%s" % (exported["xlsx"], exported["summary"]))
+    for ln in lines:
+        out(ln, a)
+    if a.draft:
+        print()
+        out("—— 客服回复草稿 ——", a)
+        out(draft, a)
+
+
+# --------------------------------------------------------------------------
+# 校徽订单 / 加工单状态查询（只读）
+# --------------------------------------------------------------------------
+
+BADGE_STATE = {1: "待制作", 2: "制作中", 3: "物流中", 4: "已完成", 5: "已作废"}
+BADGE_STATE_TEXT = {
+    1: "待制作（已支付，还没开始制作）",
+    2: "制作中（已交工厂制作，还没寄出）",
+    3: "物流中（已寄出，运输途中）",
+    4: "已完成（已交付/已收到货）",
+    5: "已作废",
+}
+
+
+def _badge_state_code(v):
+    try:
+        return int(v)
+    except Exception:
+        return 0
+
+
+def _badge_state_label(code):
+    return BADGE_STATE.get(code, "未知状态")
+
+
+def _badge_matches_school(rec, kw):
+    kw = (kw or "").strip()
+    if not kw:
+        return True
+    text = "%s %s" % (rec.get("orgName") or "", rec.get("campusName") or "")
+    if kw in text:
+        return True
+    # 允许学校简称，如去掉「小学」后缀的关键词可匹配完整校名
+    core = re.sub(r"(完全小学|实验小学|实验学校|小学|中学|初中|高中|学校|校区|分校)$", "", kw).strip()
+    return len(core) >= 2 and core in text
+
+
+def _badge_date(v):
+    s = str(v or "").strip()
+    if len(s) < 10:
+        return None
+    try:
+        return _dt.date.fromisoformat(s[:10])
+    except Exception:
+        return None
+
+
+def _badge_fetch_makes(client, org_name, start_d, end_d):
+    params = {"schoolName": org_name}
+    if start_d:
+        params["startDate"] = start_d.isoformat()
+    if end_d:
+        params["endDate"] = end_d.isoformat()
+    path = "/api/badge/product/make/selectPageForAdmin?" + urllib.parse.urlencode(params)
+    return _paged_get(client, path)
+
+
+def _badge_build_item(o, makes):
+    code = _badge_state_code(o.get("makeState"))
+    item = {
+        "school": (o.get("orgName") or "").strip(),
+        "campus": (o.get("campusName") or "").strip(),
+        "grade": (o.get("gradeName") or "").strip(),
+        "className": (o.get("className") or "").strip(),
+        "student": (o.get("studentName") or "").strip(),
+        "product": (o.get("productName") or "").strip(),
+        "orderDate": str(o.get("createDate") or ""),
+        "orderedBy": (o.get("createByName") or "").strip(),
+        "orderStatus": _badge_state_label(code),
+        "orderStatusCode": code,
+        "startMakingTime": str(o.get("startMakingTime") or ""),
+        "sendingTime": str(o.get("sendingTime") or ""),
+        "doneTime": str(o.get("doneTime") or ""),
+        "conclusion": BADGE_STATE_TEXT.get(code, "未知状态"),
+        "makes": sorted(makes, key=lambda x: (1 if x.get("statusCode") == 5 else 0, str(x.get("createTime") or ""))),
+        "warnings": [],
+    }
+    effective = [m for m in item["makes"] if m.get("statusCode") != 5]
+    if effective:
+        item["primaryMake"] = effective[0].get("makeNo")
+        mcode = effective[0].get("statusCode")
+        if code == 4 and mcode != 4:
+            item["warnings"].append("订单显示已完成，但关联加工单状态是「%s」，两边不一致，建议核查" % _badge_state_label(mcode))
+        elif code == 2 and mcode == 4:
+            item["warnings"].append("加工单已完成，但订单仍显示「制作中」，建议核查")
+        elif code == 3 and mcode not in (3, 4):
+            item["warnings"].append("订单已物流中，但关联加工单状态是「%s」，建议核查" % _badge_state_label(mcode))
+    elif code not in (1, 5):
+        item["warnings"].append("未查到有效关联加工单（可能为历史/线下导入订单），以订单状态为准")
+    return item
+
+
+def _badge_timeline(o):
+    parts = []
+    if o.get("startMakingTime"):
+        parts.append("开始制作 %s" % str(o["startMakingTime"])[:16])
+    if o.get("sendingTime"):
+        parts.append("寄出 %s" % str(o["sendingTime"])[:16])
+    if o.get("doneTime"):
+        parts.append("完成 %s" % str(o["doneTime"])[:16])
+    return " → ".join(parts)
+
+
+def _collect_badge_orders(client, student, school_kw):
+    q = urllib.parse.urlencode({"studentName": student})
+    raw = _paged_get(client, "/api/badge/badgeOrder/listInPageForAdmin?" + q)
+    exact = [r for r in raw if (r.get("studentName") or "").strip() == student]
+    if exact:
+        raw = exact
+    if school_kw:
+        raw = [r for r in raw if _badge_matches_school(r, school_kw)]
+    if not raw:
+        return []
+
+    links = [[] for _ in raw]
+    by_org = {}
+    for idx, o in enumerate(raw):
+        by_org.setdefault((o.get("orgName") or "").strip(), []).append(idx)
+    for org, idxs in by_org.items():
+        if not org:
+            continue
+        starts, ends = [], []
+        for idx in idxs:
+            o = raw[idx]
+            for k in ("createDate", "startMakingTime"):
+                d = _badge_date(o.get(k))
+                if d:
+                    starts.append(d)
+            for k in ("doneTime", "sendingTime"):
+                d = _badge_date(o.get(k))
+                if d:
+                    ends.append(d)
+        start_d = (min(starts) - _dt.timedelta(days=7)) if starts else (_dt.date.today() - _dt.timedelta(days=365))
+        end_d = (max(ends) + _dt.timedelta(days=7)) if ends else _dt.date.today()
+        makes = _badge_fetch_makes(client, org, start_d, end_d)
+        for m in makes:
+            mid = m.get("id")
+            if mid is None:
+                continue
+            pq = urllib.parse.urlencode({"makeId": str(mid), "studentName": student, "page": 1, "rows": 200})
+            body = client.get("/api/badge/product/order/selectPage?" + pq)
+            recs = ((body or {}).get("data") or {}).get("records") or []
+            matched = set()
+            for r in recs:
+                oid = r.get("id")
+                if oid is None:
+                    continue
+                for idx in idxs:
+                    if raw[idx].get("id") is not None and raw[idx].get("id") == oid:
+                        matched.add(idx)
+            if not matched:
+                continue
+            try:
+                detail = (client.get("/api/badge/product/make/selectDetail?id=%s" % mid) or {}).get("data") or {}
+            except TriageError:
+                detail = {}
+            status_code = _badge_state_code(detail.get("status", m.get("status")))
+            info = {
+                "makeNo": detail.get("makeNo") or m.get("makeNo") or "",
+                "status": _badge_state_label(status_code),
+                "statusCode": status_code,
+                "createTime": str(detail.get("createTime") or m.get("createTime") or ""),
+                "orderCount": detail.get("orderNum"),
+                "badgeCount": detail.get("badgeNum"),
+                "unDoneOrderCount": detail.get("unDoneOrderNum"),
+                "void": status_code == 5,
+            }
+            for idx in matched:
+                links[idx].append(info)
+    return [_badge_build_item(o, links[i]) for i, o in enumerate(raw)]
+
+
+def _badge_draft(student, orders):
+    if not orders:
+        return "系统里没查到 %s 的校徽订单，麻烦再确认一下学校名称和学生姓名是否正确。" % student
+    if len(orders) == 1:
+        o = orders[0]
+        school = o.get("school") or "学校"
+        state = o.get("orderStatus") or "未知"
+        if state == "已完成":
+            parts = []
+            if o.get("sendingTime"):
+                parts.append("%s 已寄出" % str(o["sendingTime"])[:10])
+            if o.get("doneTime"):
+                parts.append("%s 已标记完成" % str(o["doneTime"])[:10])
+            tail = ("，" + "，".join(parts)) if parts else ""
+            return "查到%s %s的校徽订单目前是「已完成」状态%s，属于已交付/已收到货，不在制作中。" % (school, student, tail)
+        if state == "物流中":
+            return "查到%s %s的校徽订单已经寄出，目前是「物流中」状态，请留意查收。" % (school, student)
+        if state == "制作中":
+            return "查到%s %s的校徽订单目前是「制作中」状态，已经交工厂制作，还没有寄出，请再耐心等几天。" % (school, student)
+        if state == "待制作":
+            return "查到%s %s的校徽订单目前是「待制作」状态，支付成功但还没开始制作。" % (school, student)
+        return "查到%s %s的校徽订单目前是「%s」状态。" % (school, student, state)
+    lines = ["系统里查到%s共有 %d 笔校徽订单：" % (student, len(orders))]
+    for i, o in enumerate(orders, 1):
+        lines.append("%d. %s（%s 下单）：%s" % (
+            i, o.get("product") or "校徽", o.get("orderDate") or "-", o.get("orderStatus")))
+    lines.append("需要我按某一笔详细说明可以再说。")
+    return "\n".join(lines)
+
+
+def _badge_demo():
+    o = {
+        "orgName": "示例学校", "campusName": "示例学校校区", "gradeName": "二年级", "className": "2班",
+        "studentName": "示例学生", "productName": "示例学校校牌", "createDate": "2026-11-03",
+        "createByName": "示例学生家长", "makeState": 4, "startMakingTime": "2026-11-17 16:21:33",
+        "sendingTime": "2026-12-02 19:20:19", "doneTime": "2026-12-14 14:06:50",
+    }
+    makes = [{
+        "makeNo": "PO26121700001", "status": "已完成", "statusCode": 4,
+        "createTime": "2026-11-17 16:21:10", "orderCount": 29, "badgeCount": 33,
+        "unDoneOrderCount": 0, "void": False,
+    }]
+    return [_badge_build_item(o, makes)]
+
+
+def cmd_badge_order(a):
+    student = (a.student or "").strip()
+    if not student:
+        die("需要 --student 学生姓名")
+    profile = resolve_profile(a)
+    if a.demo:
+        orders = _badge_demo()
+    else:
+        hint = (a.school or "").strip()
+        core = re.sub(r"(完全小学|实验小学|实验学校|小学|中学|初中|高中|学校|校区|分校)$", "", hint).strip()
+        if len(core) >= 2:
+            hint = core
+        orders, _sess = run_with_auto_relogin(
+            a, hint,
+            lambda s: _collect_badge_orders(ApiClient(s), student, a.school or ""))
+    draft = _badge_draft(student, orders)
+    result = {"query": {"student": student, "school": a.school or ""}, "count": len(orders),
+              "orders": orders, "reply_draft": draft}
+
+    if a.json:
+        if profile == "internal":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif profile == "customer":
+            emit_json({"student": student, "orders": orders, "reply_draft": draft}, a)
+        else:
+            emit_json(result, a)
+        return
+    if profile == "customer":
+        out(draft, a)
+        return
+
+    lines = []
+    if not orders:
+        lines.append("未查到 %s%s的校徽订单。" % ((a.school + "的") if a.school else "", student))
+        lines.append("请确认学校名称与学生姓名；如果学校是简称，可以换更短的关键词重试，或去掉 --school 查全部同名学生。")
+        for ln in lines:
+            out(ln, a)
+        return
+    lines.append("【校徽订单 / 加工单状态】%s｜%s" % (a.school or "", student))
+    for i, o in enumerate(orders, 1):
+        lines.append("%d. %s｜%s %s %s" % (
+            i, o["school"], o["grade"], o["className"], o["student"]))
+        lines.append("   商品：%s（下单人：%s，下单日期 %s）" % (
+            o["product"] or "-", o["orderedBy"] or "-", o["orderDate"] or "-"))
+        lines.append("   订单状态：%s" % o["orderStatus"])
+        if o["makes"]:
+            for m in o["makes"]:
+                extra = ""
+                if m.get("orderCount") is not None:
+                    extra = "｜%s单/%s枚，未完成 %s 单" % (
+                        m.get("orderCount"), m.get("badgeCount"), m.get("unDoneOrderCount") or 0)
+                lines.append("   加工单：%s（%s）%s" % (
+                    m.get("makeNo") or "-", m.get("status"), extra))
+        else:
+            lines.append("   加工单：未查到关联加工单")
+        tl = _badge_timeline(o)
+        if tl:
+            lines.append("   时间：%s" % tl)
+        lines.append("   结论：%s" % o["conclusion"])
+        for w in o.get("warnings") or []:
+            lines.append("   注意：%s" % w)
+    for ln in lines:
+        out(ln, a)
+    if a.draft:
+        print()
+        out("—— 客服回复草稿 ——", a)
+        out(draft, a)
+
+
+def _capability_text():
+    return "\n".join([
+        "secp-triage-CLI %s — 同心共育生产环境问题排查助手（只读 + 脱敏）" % VERSION,
+        "",
+        "安装完成，我可以帮你查这些内容：",
+        "  1. 校徽订单 / 加工单状态：按学生姓名 + 学校查「待制作 / 制作中 / 物流中 / 已完成 / 已作废」，",
+        "     附开始制作、寄出、完成时间线，以及是否为有效加工单、状态是否一致。",
+        "  2. 老师身份与课表是否一致：核对手机端身份班级与智慧课表任课班级的差异。",
+        "  3. 考勤零记录统计：区间内一次打卡都没有的学生人数与名单，区分「名单内未打卡」和「未识别」，",
+        "     可导出 xlsx，并能与上一轮结果对比。",
+        "  4. 排查知识库：查问题口径、自助处理步骤与客服话术（校徽补办、亲情通话串线、校徽编号核对、",
+        "     登录失败、考勤零记录等）。",
+        "",
+        "我能做什么：",
+        "  - 只读查询：不改生产数据、不发消息、不动禅道。",
+        "  - 自动脱敏：默认不暴露账号、内部编号、token、接口路径、内部表名/字段名。",
+        "  - 生成客服话术：加 --draft 输出对外回复草稿；--profile customer 只输出结论与话术。",
+        "  - 代登录进校：本机配置运营凭据后可一条命令自动进校；没有会话时智能体会主动向你询问账号密码，",
+        "    由智能体代登录，不需要你自己敲命令。",
+        "  - 安装与自检：doctor 检查 Python、会话和脱敏回归。",
+        "",
+        "常用命令：",
+        "  secp-triage-CLI doctor                                      # 自检",
+        "  secp-triage-CLI badge order --student 学生姓名 --school 学校名 --draft",
+        "  secp-triage-CLI teacher-check --teacher 姓名 --school 学校名 --draft",
+        "  secp-triage-CLI attend zero --start YYYY-MM-DD --end YYYY-MM-DD --school 学校名 --draft",
+        "  secp-triage-CLI kb list                                     # 内置排查知识库",
+        "  secp-triage-CLI redact --text \"……\"                          # 文本脱敏",
+        "",
+        "使用前准备：",
+        "  - 需要查询生产数据时，先有可用会话：本机可 `config set-ops` 保存运营凭据自动进校，",
+        "    或用 `login --school 学校名` 代登录；没有凭据时告诉我账号、密码和学校，我来代登录。",
+        "  - 查看更完整说明：`secp-triage-CLI --help` 或包内的 SKILL.md / README.md。",
+    ])
+
+
+def cmd_about(a):
+    if getattr(a, "json", False):
+        print(json.dumps({
+            "name": "secp-triage-CLI",
+            "version": VERSION,
+            "mode": "只读 + 脱敏",
+            "can_query": [
+                "校徽订单/加工单状态（待制作/制作中/物流中/已完成/已作废）与时间线",
+                "老师手机端身份班级与智慧课表任课是否一致",
+                "考勤零记录学生人数、名单、分类与 xlsx 导出",
+                "内置排查知识库（口径、自助方案、客服话术）",
+            ],
+            "can_do": [
+                "只读查询，不改生产数据",
+                "默认脱敏输出",
+                "生成客服回复话术（--draft / --profile customer）",
+                "代登录进校与自动重登（配置运营凭据后）",
+                "自检：doctor",
+            ],
+            "commands": [
+                "secp-triage-CLI doctor",
+                "secp-triage-CLI badge order --student 学生姓名 --school 学校名 --draft",
+                "secp-triage-CLI teacher-check --teacher 姓名 --school 学校名 --draft",
+                "secp-triage-CLI attend zero --start YYYY-MM-DD --end YYYY-MM-DD --school 学校名 --draft",
+                "secp-triage-CLI kb list|search|show",
+                "secp-triage-CLI redact --text \"...\"",
+            ],
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(_capability_text())
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="secp-triage-CLI",
+        description="同心共育生产环境问题排查 CLI（只读 + 脱敏）；版本 %s" % VERSION,
+    )
+    ap.add_argument("--version", action="version", version="secp-triage-CLI %s" % VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("doctor", help="自检：Python / 会话 / 脱敏回归")
+    add_common(p)
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("about", help="能力介绍：能做什么、能查哪些内容、常用命令")
+    p.add_argument("--json", action="store_true", help="输出 JSON 结构")
+    p.set_defaults(func=cmd_about)
+
+    p = sub.add_parser("login", help="运营端代登录进校，写会话（可选；需 playwright + 运营端账号环境变量）")
+    add_common(p)
+    p.add_argument("--school", default="", help="学校名称关键词（交互终端缺省时会询问；智能体应主动向用户要学校名）")
+    p.add_argument("--user", default=None, help="同心共育账号（学校账号或运营端账号；缺省时交互终端会询问，智能体应先问用户再传入）")
+    p.add_argument("--pwd", default=None, help="同心共育密码（缺省时交互终端会提示输入；智能体应先问用户再传入，勿写入文件/日志）")
+    p.add_argument("--org-name", default=None, help="运营端所属机构名称（学校账号留空即直接登录；运营端账号必填）")
+    p.add_argument("--save-ops", action="store_true", help="把本次凭据保存到本机 ~/.config/secp-triage/ops.json（0600，不进安装包；仅运营端账号，需用户同意）")
+    p.set_defaults(func=cmd_login)
+
+    p = sub.add_parser("config", help="本机配置（运营端凭据只存本机 0600，不进安装包）")
+    sub6 = p.add_subparsers(dest="config_cmd")
+    p8 = sub6.add_parser("set-ops", help="保存运营端账号/密码/机构名到本机，供 login 与自动进校复用")
+    add_common(p8)
+    p8.add_argument("--user", default=None, help="运营端账号（也可用环境变量 SECP_OPS_USER）")
+    p8.add_argument("--pwd", default=None, help="运营端密码（也可用环境变量 SECP_OPS_PWD）")
+    p8.add_argument("--org-name", default=None, help="运营端机构名称（也可用环境变量 SECP_OPS_ORG）")
+    p8.set_defaults(func=cmd_config)
+    p9 = sub6.add_parser("show", help="查看本机运营端凭据是否已配置（不显示账号密码）")
+    add_common(p9)
+    p9.set_defaults(func=cmd_config)
+
+    p = sub.add_parser("teacher-check", help="核对老师身份名单与智慧课表任课是否一致")
+    add_common(p)
+    p.add_argument("--teacher", default="", help="老师姓名")
+    p.add_argument("--school", default="", help="学校名（仅展示用，会话里有学校时自动带出）")
+    p.add_argument("--draft", action="store_true", help="附带输出客服回复草稿")
+    p.add_argument("--demo", action="store_true", help="用内置合成样例跑一遍（不联网、不需要会话）")
+    p.set_defaults(func=cmd_teacher_check)
+
+    p = sub.add_parser("attend", help="考勤统计（只读）：零考勤学生名单、人数与未识别分类")
+    sub5 = p.add_subparsers(dest="attend_cmd")
+    p7 = sub5.add_parser("zero", help="统计区间内一次考勤记录都没有的学生")
+    add_common(p7)
+    p7.add_argument("--start", default="", help="开始日期 YYYY-MM-DD（默认：结束日期前 29 天）")
+    p7.add_argument("--end", default="", help="结束日期 YYYY-MM-DD（默认：今天）")
+    p7.add_argument("--school", default="", help="学校名（展示与导出文件名；会话里有则自动带出）")
+    p7.add_argument("--out-dir", default="", help="导出目录：写 summary.json 与 xlsx 名单")
+    p7.add_argument("--prev-json", default="", help="上一轮 summary.json，用于对比清出/新增")
+    p7.add_argument("--list-limit", type=int, default=100, help="文本输出名单上限（默认 100；0 表示全部）")
+    p7.add_argument("--draft", action="store_true", help="附带输出客服回复草稿")
+    p7.add_argument("--demo", action="store_true", help="用内置合成样例跑一遍（不联网、不需要会话）")
+    p7.set_defaults(func=cmd_attend_zero)
+
+    p = sub.add_parser("kb", help="内置排查知识库")
+    sub3 = p.add_subparsers(dest="kb_cmd")
+    p3 = sub3.add_parser("list", help="列出条目")
+    add_common(p3)
+    p3.set_defaults(func=cmd_kb)
+    p4 = sub3.add_parser("search", help="按关键词搜索")
+    add_common(p4)
+    p4.add_argument("query")
+    p4.set_defaults(func=cmd_kb)
+    p5 = sub3.add_parser("show", help="查看条目；--draft 只输出客服话术")
+    add_common(p5)
+    p5.add_argument("id")
+    p5.add_argument("--draft", action="store_true", help="只输出客服话术草稿")
+    p5.set_defaults(func=cmd_kb)
+
+    p = sub.add_parser("redact", help="文本脱敏 / 敏感信息检查")
+    add_common(p)
+    p.add_argument("--text", default=None, help="要脱敏的文本")
+    p.add_argument("--file", default=None, help="要脱敏的文件")
+    p.add_argument("--check", action="store_true", help="只检查是否含敏感信息（含则退出码 2）")
+    p.set_defaults(func=cmd_redact)
+
+    p = sub.add_parser("badge", help="校徽订单 / 加工单状态查询（只读）")
+    sub7 = p.add_subparsers(dest="badge_cmd")
+    p10 = sub7.add_parser("order", help="按学生姓名+学校查询校徽订单及对应加工单状态")
+    add_common(p10)
+    p10.add_argument("--student", required=True, help="学生姓名")
+    p10.add_argument("--school", default="", help="学校名称关键词（可简写；用于过滤与消歧）")
+    p10.add_argument("--draft", action="store_true", help="附带输出客服回复草稿")
+    p10.add_argument("--demo", action="store_true", help="用内置合成样例跑一遍（不联网、不需要会话）")
+    p10.set_defaults(func=cmd_badge_order)
+
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    if not getattr(a, "cmd", None):
+        ap.print_help()
+        print()
+        print(_capability_text())
+        return 0
+    if a.cmd == "config" and not getattr(a, "config_cmd", None):
+        print("用法：secp-triage-CLI config set-ops --user 账号 --pwd 密码 --org-name 机构名 | secp-triage-CLI config show", file=sys.stderr)
+        return 2
+    if a.cmd == "attend" and not getattr(a, "attend_cmd", None):
+        print("用法：secp-triage-CLI attend zero --start YYYY-MM-DD --end YYYY-MM-DD --school 学校名 [--out-dir ./out] [--draft]", file=sys.stderr)
+        return 2
+    if a.cmd == "kb" and not getattr(a, "kb_cmd", None):
+        print("用法：secp-triage-CLI kb list | search 关键词 | show 条目ID", file=sys.stderr)
+        return 2
+    if a.cmd == "badge" and not getattr(a, "badge_cmd", None):
+        print("用法：secp-triage-CLI badge order --student 学生姓名 [--school 学校关键词] [--draft]", file=sys.stderr)
+        return 2
+    try:
+        return a.func(a) or 0
+    except TriageError as e:
+        # 这里只输出本 CLI 自己组织的提示（已不含凭据/编号）；接口返回的业务报错在 ApiClient 里已脱敏
+        print("错误：" + str(e), file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        # 管道下游（如 head）提前关闭时不报错
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        return 0
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
