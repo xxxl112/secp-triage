@@ -104,3 +104,7 @@ if ($pyExe) {
     Write-Host '      Install from https://www.python.org/downloads/ (tick "Add python.exe to PATH"),'
     Write-Host '      then run: secp-triage-CLI about'
 }
+
+# the Python probe may leave a non-zero exit code; keep the caller's shell clean
+if ($LASTEXITCODE -ne 0) { cmd /c exit 0 > $null }
+
