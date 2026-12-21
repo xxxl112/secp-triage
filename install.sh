@@ -6,8 +6,10 @@
 # 可覆盖：BIN_DIR / SKILL_DIR / SECP_DIST_BASE
 set -eu
 
-DIST_BASE="${SECP_DIST_BASE:-https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main}"
 GH_BASE="https://raw.githubusercontent.com/xxxl112/secp-triage/main"
+# 按顺序尝试：自定义镜像 → jsDelivr → gh-proxy 加速 → GitHub raw
+BASES="${SECP_DIST_BASE:-https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main}"
+BASES="$BASES https://gh-proxy.com/$GH_BASE $GH_BASE"
 BIN_DIR="${BIN_DIR:-$HOME/bin}"
 SKILL_DIR="${SKILL_DIR:-$HOME/.agents/skills/secp-triage}"
 
@@ -19,8 +21,8 @@ fetch() {
     cp "$HERE/$1" "$2"
     return 0
   fi
-  for base in "$DIST_BASE" "$GH_BASE"; do
-    if curl -fsSL "$base/$1" -o "$2" 2>/dev/null && [ -s "$2" ]; then
+  for base in $BASES; do
+    if curl -fsSL --max-time 60 "$base/$1" -o "$2" 2>/dev/null && [ -s "$2" ]; then
       return 0
     fi
   done
