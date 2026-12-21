@@ -1,18 +1,36 @@
 # secp-triage one-line installer for Windows (PowerShell 5.1+)
 # Usage:
-#   irm https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main/install-windows.ps1 | iex
+#   irm https://gh-proxy.com/https://raw.githubusercontent.com/xxxl112/secp-triage/main/install-windows.ps1 | iex
 # Override: $env:SECP_TRIAGE_BIN, $env:SECP_TRIAGE_SKILL_DIR, $env:SECP_DIST_BASE
 $ErrorActionPreference = 'Stop'
 
-$DistBase = if ($env:SECP_DIST_BASE) { $env:SECP_DIST_BASE } else { 'https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main' }
-$Mirrors = @($DistBase, 'https://raw.githubusercontent.com/xxxl112/secp-triage/main')
+# PS 5.1 on older Windows builds defaults to TLS1.0; most mirrors need TLS1.2
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
-function Get-DistFile {
+$GhRaw = 'https://raw.githubusercontent.com/xxxl112/secp-triage/main'
+$Sources = @()
+if ($env:SECP_DIST_BASE) { $Sources += $env:SECP_DIST_BASE.TrimEnd('/') }
+$Sources += @(
+    "https://gh-proxy.com/$GhRaw",
+    'https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main',
+    $GhRaw
+)
+
+$hasCurl = $null -ne (Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue)
+
+function Save-Dist {
     param([string]$Name, [string]$Dest)
-    foreach ($m in $Mirrors) {
+    foreach ($base in $Sources) {
+        $url = "$base/$Name"
+        if ($hasCurl) {
+            try {
+                & curl.exe -fsSL --max-time 60 $url -o $Dest 2>$null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $Dest) -and (Get-Item -LiteralPath $Dest).Length -gt 1000) { return $true }
+            } catch { }
+        }
         try {
-            Invoke-WebRequest -Uri "$m/$Name" -OutFile $Dest -UseBasicParsing
-            if ((Get-Item -LiteralPath $Dest).Length -gt 0) { return $true }
+            Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 60
+            if ((Test-Path -LiteralPath $Dest) -and (Get-Item -LiteralPath $Dest).Length -gt 1000) { return $true }
         } catch { }
     }
     return $false
@@ -26,8 +44,12 @@ $cli = Join-Path $bin 'secp-triage-CLI.py'
 $skl = Join-Path $skillDir 'SKILL.md'
 
 Write-Host 'Downloading secp-triage ...'
-if (-not (Get-DistFile 'secp-triage-CLI' $cli)) { throw 'Download failed: secp-triage-CLI (set SECP_DIST_BASE to a reachable mirror)' }
-if (-not (Get-DistFile 'SKILL.md' $skl)) { throw 'Download failed: SKILL.md' }
+if (-not (Save-Dist 'secp-triage-CLI' $cli)) {
+    throw 'Download failed for secp-triage-CLI. Set $env:SECP_DIST_BASE to a reachable mirror and rerun.'
+}
+if (-not (Save-Dist 'SKILL.md' $skl)) {
+    throw 'Download failed for SKILL.md. Set $env:SECP_DIST_BASE to a reachable mirror and rerun.'
+}
 
 # launcher: prefer Python Launcher (py -3), fall back to python
 $cmdPath = Join-Path $bin 'secp-triage-CLI.cmd'
