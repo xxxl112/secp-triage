@@ -9,7 +9,7 @@
 **Windows（PowerShell 里粘这一行）**
 
 ```powershell
-irm https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main/install-windows.ps1 | iex
+irm https://gh-proxy.com/https://raw.githubusercontent.com/xxxl112/secp-triage/main/install-windows.ps1 | iex
 ```
 
 装到 `%USERPROFILE%\bin`（并加入用户 PATH）：`secp-triage-CLI.py` + 启动器 `secp-triage-CLI.cmd`，SKILL.md 落在 `%USERPROFILE%\.agents\skills\secp-triage\`。
@@ -17,21 +17,29 @@ irm https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main/install-windows.ps1 | i
 **macOS / Linux**
 
 ```bash
-curl -fsSL https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main/install.sh | sh
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/xxxl112/secp-triage/main/install.sh | sh
 ```
 
 装到 `~/bin/secp-triage-CLI`，SKILL.md 落在 `~/.agents/skills/secp-triage/SKILL.md`。自定义位置：
 
 ```bash
 BIN_DIR=/usr/local/bin SKILL_DIR=~/.claude/skills/secp-triage \
-  sh -c 'curl -fsSL https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main/install.sh | sh'
+  sh -c 'curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/xxxl112/secp-triage/main/install.sh | sh'
 ```
 
 不想用一行命令：下载仓库 zip → 解压 → macOS 双击 `install.command`（或 `bash install.sh`）；Windows 在该目录跑 `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1`。
 
-`cdn.jsdelivr.net` 国内可达；若所在网络连不上，把地址里的
-`https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main` 换成
-`https://raw.githubusercontent.com/xxxl112/secp-triage/main`，或用 `SECP_DIST_BASE` 指向自己的镜像。
+### 下载镜像
+
+地址里的 `https://gh-proxy.com/https://raw.githubusercontent.com/xxxl112/secp-triage/main` 是一个加速前缀，换成下面任一等价基址都能用：
+
+| 基址 | 说明 |
+|---|---|
+| `https://gh-proxy.com/https://raw.githubusercontent.com/xxxl112/secp-triage/main` | 默认，国内多数网络可通 |
+| `https://cdn.jsdelivr.net/gh/xxxl112/secp-triage@main` | jsDelivr；部分内网会重置连接 |
+| `https://raw.githubusercontent.com/xxxl112/secp-triage/main` | 官方源；国内常被阻断 |
+
+安装脚本内部已按上表顺序自动回退，脚本自身下载失败时才需要手动换基址；也可以把自己的镜像地址通过 `SECP_DIST_BASE`（Windows：`$env:SECP_DIST_BASE`）指过去。
 
 ## 装完先自检
 
